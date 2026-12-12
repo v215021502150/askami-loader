@@ -1,0 +1,120 @@
+name: 📊 b_calc_metrics  (расчёт метрик)
+
+# =============================================================================
+# Компании берутся из таблицы b_company в Supabase.
+# Secrets: только SUPABASE_URL + SUPABASE_KEY (ALTEGIO_ID не нужен).
+#
+# Поле company_ids:
+#   all   — пересчитать все активные компании (default)
+#   1     — только компания с company_id = 1
+#   1,2   — компании 1 и 2
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+
+      target:
+        description: "Target environment"
+        required: true
+        default: "development"
+        type: choice
+        options: ["development", "staging", "production"]
+
+      company_ids:
+        description: "Компании (all — все, или 1,2,3)"
+        required: false
+        default: "all"
+
+      dry_run:
+        description: "🔵 DRY RUN — считаем, но в Supabase не пишем"
+        type: boolean
+        default: false
+
+concurrency:
+  group: b_calc_metrics-${{ inputs.target || 'production' }}
+  cancel-in-progress: false
+  # queue: max — ожидающие прогоны копятся, а не выбрасывают друг друга; довод — у concurrency b_nightly.yml
+  queue: max
+
+jobs:
+  # Где живёт загрузчик этой среды: работа в чужом хранилище выходит сразу; переключатель —
+  # таблица b_loader_home (etl/loader_home.py). Таблицы нет — работает прежнее
+  # закрытое хранилище; прочитать не вышло — не работает никто, работа красная. Ключи среды нужны,
+  # поэтому environment тот же, что у расчёта.
+  # Пропуск этой работы пропускает calc: условие работы требует here == 'true'
+  home:
+    name: "🏠 Где загрузчик"
+    environment: ${{ inputs.target || 'production' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      here: ${{ steps.home.outputs.here }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Тот же код, что берёт работа calc (правило выбора ветки — там же)
+          ref: ${{ (inputs.target || 'production') == 'development' && 'dev' || ((inputs.target || 'production') == 'staging' && 'staging' || 'main') }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install "requests>=2.31.0"
+
+      # В журнал идёт одна строка: ни адреса базы, ни ключа
+      - name: Where the loader lives
+        id: home
+        run: python etl/loader_home.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
+  calc:
+    needs: home
+    if: ${{ needs.home.outputs.here == 'true' }}
+    name: "📊 Метрики [${{ inputs.target || 'production' }}]${{ inputs.dry_run && '  🔵 DRY' || '' }}"
+    environment: ${{ inputs.target || 'production' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: etl
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Среда разработки берёт код dev, стенд — код staging, боевая — код main,
+          # какую бы ветку ни выбрали при запуске. Слово владельца 12 и ответ владельца 21
+          # от 2026-09-18, серия webhook_kinds; стенд — решения 42 и 47 серии
+          # marketplace_publication от 2026-09-28
+          ref: ${{ (inputs.target || 'production') == 'development' && 'dev' || ((inputs.target || 'production') == 'staging' && 'staging' || 'main') }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        # supabase закреплён — довод в b_nightly.yml, шаг Install dependencies задания sync
+        run: pip install "supabase==2.34.1"
+
+      - name: Run b_calc_metrics.py
+        run: python b_calc_metrics.py
+        env:
+          # Адрес базы — из секрета: переменные шага GitHub печатает открытым текстом, секреты
+          # прячет. Запас `|| vars.SUPABASE_URL` нужен, пока в закрытом хранилище секрета адреса
+          # ещё нет (пока его нет, адрес печатается открыто); в открытом хранилище адрес — только секретом
+          SUPABASE_URL:    ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY:    ${{ secrets.SUPABASE_KEY }}
+          # Тихий журнал (серия loader_public, блок 1.2): в журнал задания — итоговая строка и код
+          # общего провала, ход работы — в отладочный журнал b_debug_log (служба etl)
+          ETL_QUIET:       "1"
+          CALC_DRY_RUN:    ${{ inputs.dry_run && '1' || '0' }}
+          CALC_COMPANIES:  ${{ inputs.company_ids }}
+          SB_BATCH:        "500"

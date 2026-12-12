@@ -1,0 +1,166 @@
+name: "b_fast_sync  (SaaS — быстрый ETL каждые 4 часа)"
+
+on:
+  schedule:
+    - cron: "0 6,10,14,18,22 * * *"   # 5x/день — production
+    - cron: "0 7,11,15,19,23 * * *"   # 5x/день — development (сдвиг +1ч)
+
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target environment"
+        required: true
+        default: "development"
+        type: choice
+        options: ["development", "staging", "production"]
+      dry_run:
+        description: "DRY RUN — читать без записи в Supabase"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      company_ids:
+        description: "company_id через запятую (пусто = все активные компании)"
+        required: false
+        default: ""
+      order_kind:
+        description: "Цель заказа: initial | planned_full | manual_full | fast | metrics (пусто = цель не названа)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: b_fast_sync-${{ github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}
+  cancel-in-progress: false
+  # Ожидающие прогоны копятся, а не выбрасывают друг друга — как у ночного задания
+  # (решение владельца 31 от 2026-10-05; строка проверена живой пробой 2026-10-03)
+  queue: max
+
+jobs:
+  # Где живёт загрузчик этой среды: работа в чужом хранилище выходит сразу; переключатель —
+  # таблица b_loader_home (etl/loader_home.py). Таблицы нет — работает прежнее закрытое хранилище;
+  # прочитать не вышло — не работает никто, работа красная. Ключи среды нужны, поэтому environment
+  # тот же, что у загрузки. Пропуск этой работы пропускает fast_sync: условие работы требует here == 'true'.
+  # Выключатель расписания (FAST_SYNC_SCHEDULE_*, описание — у работы fast_sync) стоит и здесь: при off
+  # на тике расписания не идёт ни одна машина, даже эта. Ручной запуск выключателем не трогается.
+  # Метка «обслуживает среду» — как у ночного задания (b_nightly.yml, работа home, там же довод):
+  # вне закрытого хранилища тик среды идёт, только если у хранилища LOADER_SERVES_<СРЕДА> = on;
+  # выключатель быстрой при этом действует как прежде — нужны оба
+  home:
+    if: >-
+      github.event_name != 'schedule' ||
+      (github.event.schedule == '0 7,11,15,19,23 * * *' && vars.FAST_SYNC_SCHEDULE_DEVELOPMENT != 'off'
+        && (endsWith(github.repository, '/SalonBI') || vars.LOADER_SERVES_DEVELOPMENT == 'on')) ||
+      (github.event.schedule == '0 6,10,14,18,22 * * *' && vars.FAST_SYNC_SCHEDULE_PRODUCTION != 'off'
+        && (endsWith(github.repository, '/SalonBI') || vars.LOADER_SERVES_PRODUCTION == 'on'))
+    name: "Where the loader lives"
+    environment: ${{ github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      here: ${{ steps.home.outputs.here }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Тот же код, что берёт работа fast_sync (правило выбора ветки — там же)
+          ref: ${{ (github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'development' && 'dev' || ((github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'staging' && 'staging' || 'main') }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install "requests>=2.31.0"
+
+      # В журнал идёт одна строка: ни адреса базы, ни ключа
+      - name: Where the loader lives
+        id: home
+        run: python etl/loader_home.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
+  fast_sync:
+    needs: home
+    name: "Fast sync [${{ github.event.schedule == '0 7,11,15,19,23 * * *' && 'DEV' || (github.event_name == 'workflow_dispatch' && inputs.target || 'PROD') }}]${{ inputs.dry_run == 'true' && '  DRY' || '' }}"
+    environment: ${{ github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}
+    # Выключатель запуска по расписанию — переменные репозитория (не среды: переменные среды
+    # здесь ещё не видны) FAST_SYNC_SCHEDULE_PRODUCTION и FAST_SYNC_SCHEDULE_DEVELOPMENT.
+    # Значение off — прогон по расписанию этой среды пропускается; переменной нет или значение
+    # другое — идёт, как прежде. Ручной заказ (workflow_dispatch, в том числе быстрая выгрузка
+    # суперадмина из карточки салона) выключателем не трогается. Расписание GitHub читает
+    # только из main, поэтому строка действует после выпуска. Решение владельца 11 от 2026-10-10;
+    # основание — doc/research/2026-10-09_daily_sync_readiness.md
+    # Работа в чужом хранилище выходит сразу (home): условие here — первым, выключатель расписания — вторым
+    if: >-
+      needs.home.outputs.here == 'true' && (
+      github.event_name != 'schedule' ||
+      (github.event.schedule == '0 7,11,15,19,23 * * *' && vars.FAST_SYNC_SCHEDULE_DEVELOPMENT != 'off') ||
+      (github.event.schedule == '0 6,10,14,18,22 * * *' && vars.FAST_SYNC_SCHEDULE_PRODUCTION != 'off'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: etl
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Среда разработки берёт код dev, стенд — код staging, боевая — код main,
+          # какую бы ветку ни выбрали при запуске. Слово владельца 12 и ответ владельца 21
+          # от 2026-09-18, серия webhook_kinds; стенд — по образцу ночного задания
+          # (b_nightly.yml), ARCH-053
+          ref: ${{ (github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'development' && 'dev' || ((github.event.schedule == '0 7,11,15,19,23 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'staging' && 'staging' || 'main') }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        # supabase закреплён — довод в b_nightly.yml, шаг Install dependencies задания sync
+        run: pip install "supabase==2.34.1" "requests>=2.31.0"
+
+      - name: Validate secrets
+        # Только «задан / не задан» по имени: ни начала значения, ни его длины в журнал не идёт.
+        # Адрес базы — из секрета: переменные шага GitHub печатает открытым текстом, секреты прячет.
+        # Запас `|| vars.SUPABASE_URL` нужен, пока в закрытом хранилище секрета адреса ещё нет
+        # (пока его нет, адрес печатается открыто); в открытом хранилище адрес — только секретом
+        run: |
+          missing=0
+          for name in SUPABASE_URL SUPABASE_KEY; do
+            val="${!name}"
+            if [ -z "$val" ]; then
+              echo "$name не задан"
+              missing=1
+            else
+              echo "$name задан"
+            fi
+          done
+          [ $missing -eq 0 ] || exit 1
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
+      - name: Run b_sync_altegio.py (mode=fast)
+        run: python b_sync_altegio.py
+        env:
+          SUPABASE_URL:     ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY:     ${{ secrets.SUPABASE_KEY }}
+          # Тихий журнал (серия loader_public, блок 1.2): в журнал задания — итоговая строка и код
+          # общего провала, ход работы — в отладочный журнал b_debug_log (служба etl)
+          ETL_QUIET:        "1"
+          SYNC_MODE:        "fast"
+          # Отбор салонов — той же переменной, что у ночного задания; пусто = все активные
+          SYNC_COMPANIES:   ${{ inputs.company_ids || 'all' }}
+          # Цель заказа; у прогона по расписанию и у заказа старого приложения пуста
+          SYNC_ORDER_KIND:  ${{ inputs.order_kind }}
+          SYNC_DRY_RUN:     ${{ inputs.dry_run == 'true' && '1' || '0' }}
+          SYNC_INCREMENTAL: "1"
+          SYNC_DAYS_AHEAD:  "60"
+          # Кран скорости: шаг паузы между обращениями к Altegio, сек; пусто = умолчание загрузчика
+          API_PAUSE_SEC:    ${{ vars.API_PAUSE_SEC }}
+          GITHUB_RUN_ID:    ${{ github.run_id }}

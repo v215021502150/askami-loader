@@ -1,0 +1,233 @@
+name: 📥 b_sync_altegio  (загрузка из API)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target environment"
+        required: true
+        default: "development"
+        type: choice
+        options:
+          - "development"
+          - "production"
+      date_from:
+        description: "Начало периода (YYYY-MM-DD)"
+        required: true
+        default: ""
+      date_to:
+        description: "Конец периода (YYYY-MM-DD)"
+        required: true
+        default: ""
+      dry_run:
+        description: "DRY RUN — читаем API, в Supabase НЕ пишем"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      page_size:
+        description: "Записей на страницу (рекомендуется 100)"
+        required: false
+        default: "100"
+      max_pages:
+        description: "Макс. страниц клиентов (100 стр × 100 = 10 000 клиентов)"
+        required: false
+        default: "500"
+      clear_tables:
+        description: "🗑️ ОЧИСТИТЬ все таблицы перед загрузкой (полная перезапись)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      schedule_days_history:
+        description: "Дней истории расписания сотрудников (default: 30)"
+        required: false
+        default: "30"
+      client_loyalty:
+        description: "Синхронизировать per-client лояльность (абонементы/сертификаты/депозиты). N запросов на каждого клиента — запускать не чаще 1р/день"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      company_ids:
+        description: "company_id через запятую (пусто = все активные компании)"
+        required: false
+        default: ""
+
+# Параллельный запуск в пределах одной среды запрещён — защита от дублирования данных.
+# Группа несёт среду: прогоны разработки и боевой друг за другом не встают (ARCH-053, FR-8)
+concurrency:
+  group: b_sync_altegio-${{ inputs.target || 'production' }}
+  cancel-in-progress: false
+  # Ожидающие прогоны копятся, а не выбрасывают друг друга — как у ночного задания
+  # (решение владельца 31 от 2026-10-05; строка проверена живой пробой 2026-10-03)
+  queue: max
+
+jobs:
+  # Где живёт загрузчик этой среды: работа в чужом хранилище выходит сразу; переключатель —
+  # таблица b_loader_home (etl/loader_home.py). Таблицы нет — работает прежнее
+  # закрытое хранилище; прочитать не вышло — не работает никто, работа красная. Ключи среды нужны,
+  # поэтому environment тот же, что у загрузки.
+  # Пропуск этой работы пропускает sync: условие работы требует here == 'true'
+  home:
+    name: "🏠 Где загрузчик"
+    environment: ${{ inputs.target || 'production' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      here: ${{ steps.home.outputs.here }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Тот же код, что берёт работа sync (правило выбора ветки — там же)
+          ref: ${{ (inputs.target || 'production') == 'development' && 'dev' || 'main' }}
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install "requests>=2.31.0"
+
+      # В журнал идёт одна строка: ни адреса базы, ни ключа
+      - name: Where the loader lives
+        id: home
+        run: python etl/loader_home.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
+  sync:
+    needs: home
+    if: ${{ needs.home.outputs.here == 'true' }}
+    name: "📥 Загрузка [${{ inputs.target }}] [${{ inputs.date_from }} → ${{ inputs.date_to }}]${{ inputs.clear_tables == 'true' && '  🗑️ CLEAR' || '' }}${{ inputs.dry_run == 'true' && '  🔵 DRY' || '' }}"
+    environment: ${{ inputs.target || 'production' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60        # визиты за большой период могут занять время
+    defaults:
+      run:
+        working-directory: etl
+
+    steps:
+
+      # ────────────────────────────────────────────────────────────────────────
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+        with:
+          # Среда разработки берёт код dev, любая другая — код main, какую бы
+          # ветку ни выбрали при запуске. Слово владельца 12 и ответ владельца 21
+          # от 2026-09-18, серия webhook_kinds
+          ref: ${{ (inputs.target || 'production') == 'development' && 'dev' || 'main' }}
+
+      # ────────────────────────────────────────────────────────────────────────
+      - name: 🐍 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      # ────────────────────────────────────────────────────────────────────────
+      - name: 📦 Install dependencies
+        run: |
+          pip install --upgrade pip
+          # supabase закреплён — довод в b_nightly.yml, шаг Install dependencies задания sync
+          pip install requests "supabase==2.34.1"
+          echo "─── Versions ───────────────────────────────────"
+          python --version
+          pip show requests | grep -E "^(Name|Version)"
+          pip show supabase  | grep -E "^(Name|Version)"
+
+      # ────────────────────────────────────────────────────────────────────────
+      # Входы заказа идут в шаг через env, а не подстановкой в текст скрипта: подстановка
+      # исполняла бы присланное как код оболочки и питона (серия loader_public, блок 2.1).
+      - name: 🗓️ Validate & echo period
+        env:
+          IN_DATE_FROM: ${{ inputs.date_from }}
+          IN_DATE_TO:   ${{ inputs.date_to }}
+          IN_DRY_RUN:   ${{ inputs.dry_run }}
+          IN_PAGE_SIZE: ${{ inputs.page_size }}
+          IN_MAX_PAGES: ${{ inputs.max_pages }}
+        run: |
+          echo "─── Sync parameters ────────────────────────────"
+          echo "  date_from  = $IN_DATE_FROM"
+          echo "  date_to    = $IN_DATE_TO"
+          echo "  dry_run    = $IN_DRY_RUN"
+          echo "  page_size  = $IN_PAGE_SIZE"
+          echo "  max_pages  = $IN_MAX_PAGES"
+
+          # Проверяем формат дат
+          python3 -c "
+          import os, sys, datetime
+          df = os.environ.get('IN_DATE_FROM', '')
+          dt = os.environ.get('IN_DATE_TO', '')
+          if not df or not dt:
+              print('ERROR: date_from и date_to обязательны')
+              sys.exit(1)
+          try:
+              d1 = datetime.date.fromisoformat(df)
+              d2 = datetime.date.fromisoformat(dt)
+          except ValueError as e:
+              print(f'ERROR: неверный формат даты: {e}')
+              sys.exit(1)
+          if d1 > d2:
+              print(f'ERROR: date_from ({df}) > date_to ({dt})')
+              sys.exit(1)
+          days = (d2 - d1).days + 1
+          print(f'Период: {df} → {dt}  ({days} дней)')
+          if days > 366:
+              print('WARN: период > 1 года — синхронизация займёт много времени')
+          "
+
+      # ────────────────────────────────────────────────────────────────────────
+      - name: 🔑 Check secrets
+        # Только «задан / не задан» по имени: ни начала значения, ни номеров Altegio в журнал не идёт
+        # (наши номера салонов — только у заказа названных салонов, в переменных шага).
+        # Адрес базы — из секрета: переменные шага GitHub печатает открытым текстом, секреты прячет.
+        # Запас `|| vars.SUPABASE_URL` нужен, пока в закрытом хранилище секрета адреса ещё нет
+        # (пока его нет, адрес печатается открыто); в открытом хранилище адрес — только секретом
+        run: |
+          echo "─── Checking secrets ───────────────────────────"
+          MISSING=""
+          [ -z "$SUPABASE_URL" ] && MISSING="$MISSING SUPABASE_URL"
+          [ -z "$SUPABASE_KEY" ] && MISSING="$MISSING SUPABASE_KEY"
+          if [ -n "$MISSING" ]; then
+            echo "❌ Не заданы:$MISSING"
+            exit 1
+          fi
+          echo "✅ SUPABASE_URL задан"
+          echo "✅ SUPABASE_KEY задан"
+        env:
+          SUPABASE_URL:    ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY:    ${{ secrets.SUPABASE_KEY }}
+
+      # ────────────────────────────────────────────────────────────────────────
+      - name: 🔄 Run b_sync_altegio
+        id: sync
+        env:
+          SUPABASE_URL:               ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY:               ${{ secrets.SUPABASE_KEY }}
+          # Тихий журнал (серия loader_public, блок 1.2): в журнал задания — итоговая строка и код
+          # общего провала, ход работы — в отладочный журнал b_debug_log (служба etl)
+          ETL_QUIET:                  "1"
+          SYNC_COMPANIES:             ${{ inputs.company_ids || 'all' }}
+          SYNC_DATE_FROM:             ${{ inputs.date_from }}
+          SYNC_DATE_TO:               ${{ inputs.date_to }}
+          SYNC_DRY_RUN:               ${{ inputs.dry_run == 'true' && '1' || '0' }}
+          SYNC_PAGE_SIZE:             ${{ inputs.page_size || '100' }}
+          SYNC_MAX_PAGES:             ${{ inputs.max_pages || '500' }}
+          SYNC_CLEAR_TABLES:          ${{ inputs.clear_tables == 'true' && '1' || '0' }}
+          SYNC_SCHEDULE_DAYS_HISTORY: ${{ inputs.schedule_days_history || '30' }}
+          SYNC_CLIENT_LOYALTY:        ${{ inputs.client_loyalty == 'true' && '1' || '0' }}
+          API_TIMEOUT:                "20"
+          API_RETRY_MAX:              "3"
+          # Кран скорости: шаг паузы между обращениями к Altegio, сек; пусто = умолчание загрузчика
+          API_PAUSE_SEC:              ${{ vars.API_PAUSE_SEC }}
+        run: python b_sync_altegio.py

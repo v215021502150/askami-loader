@@ -1,0 +1,5 @@
+{
+  "medium":  { "multiplier": 1.5, "min_days": 45 },
+  "high":    { "multiplier": 2.0, "min_days": 60 },
+  "churned": { "multiplier": 3.0, "min_days": 90 }
+}

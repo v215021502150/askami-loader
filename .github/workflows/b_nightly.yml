@@ -1,0 +1,298 @@
+name: 🌙 b_nightly  (SaaS — ночная синхронизация + метрики)
+
+# =============================================================================
+# Ночная загрузка и пересчёт метрик. Салоны берутся из таблицы b_company в Supabase.
+#
+# Работы:
+#   home    — где живёт загрузчик этой среды (переключатель b_loader_home, etl/loader_home.py);
+#             работа в чужом хранилище выходит сразу: все прочие работы ниже её пропускают
+#   code    — берёт отпечаток кода одной ночи; все части и пересчёт идут этим снимком
+#   sync    — загрузка из Altegio; полная загрузка всех салонов — четыре части разом, какие
+#             салоны в какой части, решает загрузчик (SYNC_PART, etl/b_sync_altegio.py);
+#             заказ названных салонов — одной частью 1/1
+#   metrics — пересчёт метрик; ждёт все части
+#
+# Журнал задания немой (серия loader_public, блок 1.2): программы запускаются с ETL_QUIET=1 и
+# печатают в журнал задания только итоговую строку и код общего провала; ход работы идёт в
+# отладочный журнал b_debug_log (служба etl), ошибки по салонам — в журнал загрузок b_sync_log.
+# Шагов выгрузки отчёта и итоговой сводки нет. Адрес базы берётся из секрета: переменные шага
+# GitHub печатает открытым текстом, секреты прячет. Запас `|| vars.SUPABASE_URL` нужен, пока в
+# закрытом хранилище секрета адреса ещё нет: пока он не заведён, адрес печатается открыто.
+# В открытом хранилище адрес — только секретом.
+#
+# Серия loader_public, блоки 1.1 и 1.2.
+# =============================================================================
+
+on:
+  schedule:
+    - cron: "0 0 * * *"    # 00:00 UTC — production
+    - cron: "0 1 * * *"    # 01:00 UTC — development
+
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target environment"
+        required: true
+        default: "development"
+        type: choice
+        options: ["development", "staging", "production"]
+      dry_run:
+        description: "🔵 DRY RUN — читать без записи в Supabase"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      date_from:
+        description: "YYYY-MM-DD — начало периода (пусто = авто)"
+        required: false
+      date_to:
+        description: "YYYY-MM-DD — конец периода (пусто = сегодня)"
+        required: false
+      clear_tables:
+        description: "⚠️ Очистить таблицы перед синхронизацией"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      company_ids:
+        description: "company_id через запятую (пусто = все активные компании)"
+        required: false
+        default: ""
+      order_kind:
+        description: "Цель заказа: initial | planned_full | manual_full | fast | metrics (пусто = цель не названа)"
+        required: false
+        default: ""
+        type: string
+
+# Группа очереди всегда несёт среду. Первичная загрузка салона (order_kind=initial
+# с названным салоном) получает свою группу «среда + салон» и идёт рядом с плановой;
+# всё прочее — расписание, заказ без цели, заказ без салона — стоит в общей очереди
+# среды. Строка queue: max разрешает ожидающим прогонам копиться, а не выбрасывать
+# друг друга; проверена живой пробой 2026-10-03
+# (doc/research/2026-10-03_onboarding_wave_scope.md, разд. 8.2б). ARCH-053, FR-6 и FR-7
+concurrency:
+  group: b_nightly-${{ github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}${{ (inputs.order_kind == 'initial' && inputs.company_ids != '') && format('-company-{0}', inputs.company_ids) || '' }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+
+  # ===========================================================================
+  # JOB 00: Где живёт загрузчик этой среды
+  # Работа в чужом хранилище выходит сразу; переключатель — таблица b_loader_home.
+  # Таблицы нет — работает прежнее закрытое хранилище; прочитать не вышло — не работает никто,
+  # работа красная (etl/loader_home.py). Ключи среды нужны, поэтому environment тот же, что у загрузки. Пропуск этой работы
+  # пропускает все остальные: code ждёт её по условию, sync — по needs: code (зависимая работа
+  # без условия-состояния пропускается, когда пропущена та, что её ждёт), metrics — по условию
+  # ниже (оно несёт !cancelled(), поэтому обычного пропуска у неё нет, а потому here записан в нём явно)
+  #
+  # Метка «обслуживает среду» (серия loader_public, блок 2.2, ответ владельца 11). GitHub гонит
+  # расписание из основной ветки хранилища за обе среды сразу. В закрытом хранилище (имя
+  # оканчивается на /SalonBI; полное имя — в etl/loader_home.py, в задание его не пускает страж
+  # публикации) расписание идёт как прежде. В любом другом — открытом — тик среды идёт, только если
+  # у хранилища стоит переменная LOADER_SERVES_DEVELOPMENT / LOADER_SERVES_PRODUCTION = on; иначе
+  # работа пропускается тихо, без машины и без письма о провале. Ручной запуск меткой не трогается.
+  # Метку продакшна ставят одним шагом с ключами продакшна, до переключателя (раздел плана
+  # «Продакшн — после серии»).
+  # ===========================================================================
+  home:
+    if: >-
+      github.event_name != 'schedule' ||
+      endsWith(github.repository, '/SalonBI') ||
+      (github.event.schedule == '0 1 * * *' && vars.LOADER_SERVES_DEVELOPMENT == 'on') ||
+      (github.event.schedule == '0 0 * * *' && vars.LOADER_SERVES_PRODUCTION == 'on')
+    name: "🏠 Где загрузчик"
+    environment: ${{ github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      here: ${{ steps.home.outputs.here }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Тот же код, что берёт работа code (правило выбора ветки — там же)
+          ref: ${{ (github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'development' && 'dev' || ((github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'staging' && 'staging' || 'main') }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install "requests>=2.31.0"
+
+      # В журнал идёт одна строка: ни адреса базы, ни ключа
+      - name: Where the loader lives
+        id: home
+        run: python etl/loader_home.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
+  # ===========================================================================
+  # JOB 0: Снимок кода ночи
+  # ===========================================================================
+  code:
+    name: "🔖 Снимок кода"
+    needs: home
+    if: ${{ needs.home.outputs.here == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code_sha: ${{ steps.code.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Среда разработки берёт код dev, стенд — код staging, боевая — код main,
+          # какую бы ветку ни выбрали при запуске. Слово владельца 12 и ответ владельца 21
+          # от 2026-09-18, серия webhook_kinds; стенд — решения 42 и 47 серии
+          # marketplace_publication от 2026-09-28
+          ref: ${{ (github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'development' && 'dev' || ((github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production')) == 'staging' && 'staging' || 'main') }}
+
+      # Отпечаток взятого кода — выход работы code_sha: все части загрузки и расчёт метрик
+      # этой ночи берут один и тот же снимок, даже если между работами в dev пришла правка
+      - name: Code snapshot
+        id: code
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # ===========================================================================
+  # JOB 1: Синхронизация данных из Altegio (части)
+  # ===========================================================================
+  sync:
+    name: "📥 Sync [${{ github.event.schedule == '0 1 * * *' && 'DEV' || (github.event_name == 'workflow_dispatch' && inputs.target || 'PROD') }}] часть ${{ matrix.shard.part }}${{ inputs.dry_run == 'true' && '  🔵 DRY' || '' }}"
+    environment: ${{ github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}
+    needs: code
+    runs-on: ubuntu-latest
+    # Части: полная загрузка всех салонов (расписание или заказ без названных салонов) —
+    # четыре части разом; заказ с названными салонами (первичная, ручная, быстрая) — одна
+    # часть 1/1. Условие одно и стоит в одном месте: каждый элемент несёт и номер части, и
+    # их число, так что SYNC_PART ниже не может разойтись с составом матрицы. Пустой и
+    # отсутствующий вход company_ids (у расписания его нет вовсе) в выражении ложны, любая
+    # непустая строка истинна. Истинность выбрана вместо сравнения с '': у расписания вход
+    # отсутствует (не строка), и сравнение держалось бы на приведении типов выражений.
+    strategy:
+      fail-fast: false   # провал одной части не отменяет соседние и не отменяет пересчёт
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(inputs.company_ids && '[{"part":1,"total":1}]' || '[{"part":1,"total":4},{"part":2,"total":4},{"part":3,"total":4},{"part":4,"total":4}]') }}
+    # Зеркало этого числа — nightly_job_timeout_minutes в server/lib/defaults.ts: по нему приложение
+    # судит о длительности первичной загрузки. Править оба числа вместе.
+    # 150 с 2026-12-05 (было 60): салоны идут по очереди, при 20 салонах плохая ночь — около
+    # 75 минут (замер doc/research/2026-12-05_prod_capacity.md). Держать заметно ниже
+    # stale_running_sync_hours (3 ч) в server/lib/defaults.ts — пояснение там, у зеркала.
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: etl
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Все части загрузки и расчёт метрик одной ночи идут одним снимком кода — тем,
+          # что взяла работа code (какая бы ветка ни выбрана — правило выбора там же)
+          ref: ${{ needs.code.outputs.code_sha }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        # supabase закреплён (тянет postgrest той же версии): выгрузка опирается на то,
+        # как библиотека пишет порцию строк — карточка R37, ответ владельца 21 от 2026-11-26
+        run: pip install "supabase==2.34.1" "requests>=2.31.0"
+
+      - name: Validate secrets
+        # Только «задан / не задан» по имени: ни начала значения, ни его длины в журнал не идёт
+        run: |
+          missing=0
+          for name in SUPABASE_URL SUPABASE_KEY; do
+            val="${!name}"
+            if [ -z "$val" ]; then
+              echo "❌ $name не задан"
+              missing=1
+            else
+              echo "✅ $name задан"
+            fi
+          done
+          [ $missing -eq 0 ] || exit 1
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
+      - name: Run b_sync_altegio.py
+        run: python b_sync_altegio.py
+        env:
+          SUPABASE_URL:      ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY:      ${{ secrets.SUPABASE_KEY }}
+          # Тихий журнал: в журнал задания — итоговая строка и код общего провала, ход — в b_debug_log
+          ETL_QUIET:         "1"
+          # Параметры запуска
+          SYNC_DRY_RUN:      ${{ inputs.dry_run == 'true' && '1' || '0' }}
+          SYNC_DATE_FROM:    ${{ inputs.date_from }}
+          SYNC_DATE_TO:      ${{ inputs.date_to }}
+          SYNC_CLEAR_TABLES: ${{ inputs.clear_tables == 'true' && '1' || '0' }}
+          SYNC_COMPANIES:    ${{ inputs.company_ids || 'all' }}
+          # Часть «k/N» берётся из того же элемента матрицы, что и номер части: число частей
+          # в одном месте — в выражении матрицы выше
+          SYNC_PART:         "${{ matrix.shard.part }}/${{ matrix.shard.total }}"
+          # Цель заказа; у прогона по расписанию и у заказа старого приложения пуста
+          SYNC_ORDER_KIND:   ${{ inputs.order_kind }}
+          SYNC_MODE:         "full"
+          SYNC_INCREMENTAL:  "1"
+          SYNC_DAYS_AHEAD:   "60"
+          # Кран скорости: шаг паузы между обращениями к Altegio, сек; пусто = умолчание загрузчика
+          API_PAUSE_SEC:     ${{ vars.API_PAUSE_SEC }}
+          GITHUB_RUN_ID:     ${{ github.run_id }}
+
+  # ===========================================================================
+  # JOB 2: Пересчёт метрик (запускается после всех частей sync, успешных или нет)
+  # ===========================================================================
+  metrics:
+    name: "📊 Метрики [${{ github.event.schedule == '0 1 * * *' && 'DEV' || (github.event_name == 'workflow_dispatch' && inputs.target || 'PROD') }}]${{ inputs.dry_run == 'true' && '  🔵 DRY' || '' }}"
+    environment: ${{ github.event.schedule == '0 1 * * *' && 'development' || (github.event_name == 'workflow_dispatch' && inputs.target || 'production') }}
+    # Пересчёт ждёт все части загрузки: needs.sync.result — общий исход всех частей
+    # (success — все прошли, failure — хотя бы одна упала). Провал одной части не
+    # отменяет соседние (fail-fast: false у sync) и не отменяет пересчёт.
+    needs: [home, code, sync]
+    runs-on: ubuntu-latest
+    # Потолок пересчёта 60 минут (был 30) — серия loader_public, ответ владельца
+    timeout-minutes: 60
+    # Работа в чужом хранилище выходит сразу (home): here записан явно, потому что условие с
+    # !cancelled() обычного пропуска вслед за пропущенными работами не даёт
+    if: ${{ !cancelled() && needs.home.outputs.here == 'true' && (needs.sync.result == 'success' || needs.sync.result == 'failure') }}
+    defaults:
+      run:
+        working-directory: etl
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Загрузка и расчёт одной ночи идут одним снимком кода — тем, что взяла работа code.
+          # Выражения-запаса нет: пересчёт идёт только когда sync вернулся success или failure,
+          # а sync стартует лишь после успешной работы code, значит снимок есть всегда
+          ref: ${{ needs.code.outputs.code_sha }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        # supabase закреплён — довод выше, шаг Install dependencies задания sync
+        run: pip install "supabase==2.34.1"
+
+      - name: Run b_calc_metrics.py
+        run: python b_calc_metrics.py
+        env:
+          SUPABASE_URL:    ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_KEY:    ${{ secrets.SUPABASE_KEY }}
+          # Тихий журнал: в журнал задания — итоговая строка и код общего провала, ход — в b_debug_log
+          ETL_QUIET:       "1"
+          CALC_DRY_RUN:    ${{ inputs.dry_run == 'true' && '1' || '0' }}
+          CALC_COMPANIES:  ${{ inputs.company_ids || 'all' }}
+          GITHUB_RUN_ID:   ${{ github.run_id }}
