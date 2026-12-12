@@ -5551,7 +5551,7 @@ def _reset_state():
     """Сброс глобальных счётчиков перед каждой компанией."""
     global _ERRORS, _WARNINGS, _LAST_SYNC_AT, _PHASE_GROUPS
     global _CURRENT_GROUP, _PROGRESS_SB, _GROUP_UPSERTED, _PROGRESS_LAST_T
-    global _REJECTED_RUN, _ISOLATE_OFF
+    global _REJECTED_RUN, _ISOLATE_OFF, _SYNC_LOG_ID
     STATS.d.clear()
     _LOG.clear()
     _ERRORS   = 0
@@ -5564,6 +5564,9 @@ def _reset_state():
     _PROGRESS_SB = None
     _GROUP_UPSERTED = 0
     _PROGRESS_LAST_T = 0.0
+    # Номер строки журнала загрузок ставит только удачная вставка (sync_log_init): не сброшенный,
+    # он отдал бы ход салона, чья строка не создалась, строке прошлого салона (долг F43).
+    _SYNC_LOG_ID = None
 
 
 def _drop_editions_without_altegio(sb, companies):
