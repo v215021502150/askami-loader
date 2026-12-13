@@ -342,10 +342,12 @@ def pick_language(country: Optional[str]) -> Optional[str]:
 # CURRENCY helpers  (серия data_altegio, блок 4; карточка N49)
 # =============================================================================
 # Altegio о салоне шлёт только знак валюты (`currency_short_title`, «€»), кода не шлёт (проба
-# блока 4, `doc/series-debrief/data_altegio.md`). Поле `b_company.currency` держит код ISO либо пусто
-# (серия salon_currency, блок 1.1): знак или написание из таблицы переводится в код; общий («$»),
-# незнакомый и пустой знак дают пусто, а не евро (ответ владельца 11 от 2026-11-23: общий и незнакомый
-# знак не угадывается). Код такому салону ставит суперадмин рукой в карточке салона.
+# блока 4, `doc/series-debrief/data_altegio.md`). Знак или написание из таблицы переводится здесь в код
+# ISO. Общий («$») и незнакомый знак кладётся в `b_company.currency` как есть, первыми тремя знаками,
+# пустой — пусто: кодом это не считается, суммы идут без валюты. Код такому салону ставит доводка
+# подключения по стране салона (`server/services/tenant-finalization.ts`, правило —
+# `shared/utils/country-currency.ts`; решение владельца 11 от 2026-12-13), страны нет — суперадмин рукой.
+# Выгрузка валюту по стране не выбирает: страну из текста узнаёт код продукта, второй таблицы стран нет.
 # Таблицу знаков выгрузка не хранит: хозяин правила — `shared/utils/currency.ts`, таблица — общий файл
 # `shared/currency-signs.json` (`sign_to_code`); путь считается от файла самого скрипта, как у правила
 # риска ухода в `etl/b_calc_metrics.py`. Копии таблицы здесь нет.
@@ -353,11 +355,11 @@ CURRENCY_SIGNS_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "shared", "currency-signs.json"
 )
 
-def _load_currency_sign_table(path: str) -> Dict[str, str]:
-    """Читает `sign_to_code` общего файла знаков; любой изъян — FATAL и выход (как у правила риска)."""
+def _read_currency_file(path: str) -> Any:
+    """Читает общий файл знаков; нет файла или он не читается — FATAL и выход (как у правила риска)."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
+            return json.load(fh)
     except FileNotFoundError:
         print(f"FATAL: нет общего файла знаков валюты: {path}")
         etl_debug_log.fail("no_shared_file")
@@ -366,6 +368,10 @@ def _load_currency_sign_table(path: str) -> Dict[str, str]:
         print(f"FATAL: общий файл знаков валюты не читается ({path}): {e}")
         etl_debug_log.fail("no_shared_file")
         sys.exit(1)
+
+def _load_currency_sign_table(path: str) -> Dict[str, str]:
+    """Таблица `sign_to_code` общего файла знаков; любой изъян — FATAL и выход."""
+    raw = _read_currency_file(path)
     table = raw.get("sign_to_code") if isinstance(raw, dict) else None
     if not isinstance(table, dict) or not table or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in table.items()
@@ -375,36 +381,36 @@ def _load_currency_sign_table(path: str) -> Dict[str, str]:
         sys.exit(1)
     return dict(table)
 
+def _load_iso_currency_codes(path: str) -> frozenset:
+    """Перечень `iso_codes` общего файла знаков; любой изъян — FATAL и выход."""
+    raw = _read_currency_file(path)
+    codes = raw.get("iso_codes") if isinstance(raw, dict) else None
+    if not isinstance(codes, list) or not codes or not all(isinstance(c, str) for c in codes):
+        print(f"FATAL: в общем файле знаков валюты ({path}) нет перечня iso_codes")
+        etl_debug_log.fail("no_shared_file")
+        sys.exit(1)
+    return frozenset(codes)
+
 CURRENCY_SIGN_TO_CODE = _load_currency_sign_table(CURRENCY_SIGNS_PATH)
-_CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
+ISO_CURRENCY_CODES = _load_iso_currency_codes(CURRENCY_SIGNS_PATH)
 
 def currency_code_of(value: Optional[str]) -> Optional[str]:
-    """Код по значению: код как есть, знак или написание — по таблице; иначе None."""
+    """Код по значению: код ISO как есть, знак или написание — по таблице; иначе None («LEI» — не код)."""
     v = (value or "").strip()
     if not v:
         return None
-    if _CURRENCY_CODE_RE.match(v):
+    if v in ISO_CURRENCY_CODES:
         return v
     return CURRENCY_SIGN_TO_CODE.get(v)
 
 def currency_from_altegio(sign: Optional[str]) -> Optional[str]:
     """Что выгрузка пишет в поле валюты по знаку Altegio: код по таблице (код как есть либо первые три
-    знака, найденные в таблице); общий, незнакомый и пустой знак — None (пусто, не евро)."""
+    знака, найденные в таблице); общий и незнакомый знак — как есть, до трёх знаков (ширина поля): по нему
+    и по стране код ставит доводка подключения; пустой знак — None (пусто, не евро)."""
     v = (sign or "").strip()
     if not v:
         return None
     # Обрезок до поля тоже сверяется с таблицей: «грн.» даёт UAH, а не «грн».
-    return currency_code_of(v) or currency_code_of(v[:3])
-
-def legacy_currency_from_altegio(sign: Optional[str]) -> Optional[str]:
-    """Что писала в поле валюты ПРЕЖНЯЯ выгрузка по НЕПУСТОМУ знаку Altegio: код по таблице, иначе обрезок
-    знака до трёх знаков как есть («$» оставался «$»). Переход, серия salon_currency блок 1.1: значения,
-    записанные прежним правилом, не считаются правкой рукой, иначе они застынут в поле. Пустой знак сюда
-    не входит: прежняя выгрузка писала по нему EUR, но такой EUR неотличим от EUR, поставленного рукой, а
-    салонов с первой загрузкой и пустым знаком на 2026-12-11 нет — пустой знак даёт None."""
-    v = (sign or "").strip()
-    if not v:
-        return None
     return currency_code_of(v) or currency_code_of(v[:3]) or v[:3]
 
 def same_currency(a: Optional[str], b: Optional[str]) -> bool:
@@ -1128,12 +1134,16 @@ class SB:
         except Exception as e:
             err("supabase", f"Недоступен: {e}"); return False
 
-    def select_one(self, table, field, value):
+    # С with_status=True — пара (строка, прочиталось ли): «строки нет» и «не прочиталось» вызывающий различает.
+    # Без ключа — прежнее поведение: сбой чтения выглядит как отсутствие строки, с предупреждением в журнал прохода.
+    def select_one(self, table, field, value, with_status=False):
         try:
             r = self.client.table(table).select("*").eq(field, value).limit(1).execute()
-            return r.data[0] if r.data else None
+            row, read_ok = (r.data[0] if r.data else None), True
         except Exception as e:
-            warn("supabase", f"select_one {table}.{field}={value}: {e}"); return None
+            warn("supabase", f"select_one {table}.{field}={value}: {e}")
+            row, read_ok = None, False
+        return (row, read_ok) if with_status else row
 
     # Помощники записи (серия data_altegio, блок 1): с with_status=True сообщают о сбое —
     # вызывающий решает, идти ли дальше (стирать после сорванной записи, вставлять после
@@ -1817,33 +1827,38 @@ def phase1_company(api, sb):
     # Долгосрочное решение — вынос в satellite b_company_settings
     # (parked_company_user_fields_satellite). См. также серию
     # prod_default_language_reverts_to_en (12.05.2026, авария на боевой, затронут один из наших салонов).
-    existing = sb.select_one("b_company", "altegio_company_id", safe_int(d.get("id")))
+    # Прежняя строка не прочиталась — что в ней поставлено, неизвестно: язык, пояс и валюту этим проходом не пишем
+    # вовсе (решение владельца 11 от 2026-12-13, вопрос о сбое чтения). Не пишем и ответ Altegio: по прошлому знаку
+    # из него следующий проход отличает поставленное рукой, и новый знак при старом поле сбил бы это сравнение.
+    existing, read_ok = sb.select_one("b_company", "altegio_company_id", safe_int(d.get("id")), with_status=True)
     existing_lang = existing.get("default_language") if existing else None
     existing_tz = existing.get("timezone") if existing else None
-    if existing_tz is None and raw_tz is not None:
+    if read_ok and existing_tz is None and raw_tz is not None:
         row["timezone"] = raw_tz
-    if existing_lang is None and lang is not None:
+    if read_ok and existing_lang is None and lang is not None:
         row["default_language"] = lang
     # Валюта (серия data_altegio, блок 4; ответ владельца 11 открытия серии; серия salon_currency, блок 1.1):
     # правка рукой не затирается без нового поля. Рукой правлено только то поле, что разошлось с тем, что
-    # выгрузка записала бы по ПРОШЛОМУ знаку Altegio — по нынешнему правилу и по прежнему
-    # (`legacy_currency_from_altegio`, её строки документации), — и только если первая загрузка
-    # из Altegio уже была: признак — ключ `id` в сохранённом ответе о салоне. У салона, заведённого с сайта
+    # выгрузка записала бы по ПРОШЛОМУ знаку Altegio, — и только если первая загрузка из Altegio уже была: признак — ключ `id` в сохранённом ответе о салоне. У салона, заведённого с сайта
     # или из витрины, `raw_data` — только title, country, timezone_name (`server/services/altegio-auth.ts`):
     # правки нет, поле пишется. Пустое поле — тоже не правка. Сравнение — через таблицу знаков.
+    # Код, поставленный доводкой по стране, держится этим же правилом: он расходится с неопознанным знаком.
     altegio_sign = safe_str(d.get("currency_short_title"), 32)
+    if not read_ok:
+        row.pop("currency", None)
+        row.pop("raw_data", None)
+        warn("company", "прежняя строка салона не прочиталась — язык, пояс, валюта и ответ Altegio не пишутся")
     existing_currency = (existing.get("currency") or "").strip() if existing is not None else ""
     if existing_currency:
         prev_raw = existing.get("raw_data") if isinstance(existing.get("raw_data"), dict) else {}
         if "id" in prev_raw:
             prev_sign = safe_str(prev_raw.get("currency_short_title"), 32)
-            written_by_prev = (currency_from_altegio(prev_sign), legacy_currency_from_altegio(prev_sign))
-            if not any(same_currency(existing_currency, w) for w in written_by_prev):
+            if not same_currency(existing_currency, currency_from_altegio(prev_sign)):
                 row.pop("currency", None)
-                info("company", f"валюта правлена рукой ({existing_currency!r}) — выгрузка её не трогает")
-    if "currency" in row and row["currency"] is None:
-        warn("company", f"знак валюты Altegio {altegio_sign!r} не опознан — поле валюты пусто, "
-                        f"код ставит суперадмин в карточке салона")
+                info("company", f"валюта поставлена не выгрузкой ({existing_currency!r}) — выгрузка её не трогает")
+    if "currency" in row and currency_code_of(row["currency"]) is None:
+        warn("company", f"знак валюты Altegio {altegio_sign!r} не опознан — код ставит доводка подключения "
+                        f"по стране салона, страны нет — суперадмин в карточке салона")
     n = sb.upsert_batch("company","b_company",[row], on_conflict="altegio_company_id")
     STATS.add("company", fetched=1, upserted=n)
     rec = sb.select_one("b_company","altegio_company_id", row["altegio_company_id"])
