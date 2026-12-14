@@ -1,0 +1,77 @@
+name: "loader_keepalive  (пульс открытого хранилища)"
+
+# =============================================================================
+# Пульс открытого хранилища загрузчика (серия loader_public, блок 2.3, ответ владельца 12).
+#
+# GitHub сам выключает задания по расписанию в открытом хранилище, если в нём 60 дней не было
+# коммитов, а коммиты туда приносит только копия при правке загрузчика. Это задание живёт в самом
+# открытом хранилище (оно в составе копии) и раз в неделю смотрит последний коммит своей ветки:
+# старше PULSE_AFTER_DAYS дней — кладёт пустой коммит. Файлов не меняет, поэтому побайтная сверка
+# следующей копии не задета. Сломается — красный запуск на странице заданий открытого хранилища
+# (письма может не быть: файл задания приносит ключ развёртывания, а не человек); до выключения
+# остаётся ещё больше пяти недельных попыток. Что коммит служебного ключа GitHub засчитывает
+# активностью — на практике (так годами работал keepalive-workflow v1), документация этого не
+# называет: первое доказательство — живой пульс.
+#
+# В закрытом хранилище (имя оканчивается на /SalonBI; полное имя — в etl/loader_home.py) работа
+# пропускается: там пульс не нужен, а пустые коммиты были бы мусором. Пропущенная работа минут
+# не стоит. Ручной запуск из метки (не ветки) тоже пропускается: пуш создал бы ветку с её именем.
+#
+# Расписание GitHub гонит из основной ветки хранилища — пульс отмечает её. Ручной запуск с
+# ключом «сейчас» кладёт коммит без проверки возраста: им проверяют право записи.
+# =============================================================================
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"    # понедельник, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      now:
+        description: "Пустой коммит сейчас, без проверки возраста последнего"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: loader_keepalive
+  cancel-in-progress: false
+
+jobs:
+  pulse:
+    name: "Пульс"
+    if: ${{ startsWith(github.ref, 'refs/heads/') && !endsWith(github.repository, '/SalonBI') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PULSE_AFTER_DAYS: "21"   # три недели при пороге GitHub в 60 дней и недельном шаге
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pulse
+        env:
+          BRANCH: ${{ github.ref_name }}
+          NOW: ${{ inputs.now }}
+        run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          age=$(( ($(date +%s) - last) / 86400 ))
+          if [ "$NOW" != "true" ] && [ "$age" -lt "$PULSE_AFTER_DAYS" ]; then
+            echo "последний коммит $age дн. назад — пульс не нужен"
+            exit 0
+          fi
+          git config user.name "loader-keepalive"
+          git config user.email "loader-keepalive@users.noreply.github.com"
+          if [ "$NOW" = "true" ]; then
+            msg="pulse: manual run"
+          else
+            msg="pulse: $age days without loader changes"
+          fi
+          git commit --quiet --allow-empty -m "$msg"
+          git push --quiet origin "HEAD:refs/heads/$BRANCH"
+          echo "пульс: $msg"
