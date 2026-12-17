@@ -776,16 +776,80 @@ def should_skip(last_change):
 # =============================================================================
 
 class Altegio:
-    def __init__(self, cid: str, p_token: str, u_token: str):
+    """Обращения к Altegio от имени одного салона.
+
+    Ключ салона витрины — часовой ключ приложения (серия altegio_oauth): сервер меняет его
+    в строке салона раз в час, а прогон на большом салоне идёт дольше часа. Поэтому на отказ
+    «нет доступа» (HTTP 401) класс один раз перечитывает ключ салона из базы (`reread` —
+    функция без аргументов, отдаёт пару (ключ партнёра, ключ пользователя) или None) и
+    повторяет то же обращение с перечитанным ключом. Повтор один на обращение: второй 401 —
+    ошибка салона в итоге прогона (`err`), а не молчаливо недополученные данные; ключ, отвергнутый
+    и на повторе, запоминается, и пока в базе он же, следующие 401 салона идут без повтора. Отказ
+    «нет права» (403) ключом не лечится и повтора не будит. Ключ получает только сервер;
+    загрузчик его читает и в Altegio за ним не ходит."""
+
+    def __init__(self, cid: str, p_token: str, u_token: str, reread=None):
         self.cid = cid
         self.sess = requests.Session()
-        self.sess.headers.update({
-            "Authorization": f"Bearer {p_token}, User {u_token}",
-            "Accept":        "application/vnd.api.v2+json",
-        })
+        self.sess.headers.update({"Accept": "application/vnd.api.v2+json"})
+        self._set_tokens(p_token, u_token)
+        self._reread = reread
+        self._refused_key = None  # пара ключей, которую Altegio отверг и на повторе
+        self.auth_refused = 0    # отказов «нет доступа», не вылеченных перечитанным ключом
         self._last_req = 0.0
 
+    def _set_tokens(self, p_token, u_token):
+        self._tokens = (p_token, u_token)
+        self.sess.headers.update({"Authorization": f"Bearer {p_token}, User {u_token}"})
+
+    def _after_401(self, path, send, answer):
+        """Один повтор обращения после 401 с ключом, перечитанным из базы. Значения ключа
+        в журнал не пишутся — только «новый» или «тот же»."""
+        tokens = None
+        if self._reread is not None:
+            try:
+                tokens = self._reread()
+            except Exception as e:
+                warn("api", f"перечитать ключ салона после 401 не удалось: {e}")
+        if not tokens or not tokens[0] or not tokens[1]:
+            self.auth_refused += 1
+            err("api", f"HTTP 401 на {path}: Altegio отказал «нет доступа», ключ салона "
+                       f"не перечитался — ответ этого обращения не получен")
+            return answer
+        changed = tokens != self._tokens
+        self._set_tokens(*tokens)
+        if tokens == self._refused_key:
+            # Этот ключ Altegio уже отверг и на повторе: второй повтор с ним — лишний запрос
+            # на каждое обращение салона до конца его загрузки. Сменится ключ в базе — повтор вернётся.
+            self.auth_refused += 1
+            err("api", f"HTTP 401 на {path}: ключ салона в базе тот же, что Altegio уже отверг "
+                       f"на повторе, — без повтора, ответ этого обращения не получен")
+            return answer
+        again = send()
+        which = "новым" if changed else "тем же"
+        if again[0] == 401:
+            self._refused_key = tokens
+            self.auth_refused += 1
+            err("api", f"HTTP 401 на {path}: Altegio отказал «нет доступа» и после повтора "
+                       f"с {which} ключом из базы — ответ этого обращения не получен")
+        else:
+            info("api", f"HTTP 401 на {path}: ключ салона перечитан, повтор с {which} "
+                        f"ключом — HTTP {again[0]}")
+        return again
+
     def get(self, path, params=None):
+        answer = self._get(path, params)
+        if answer[0] == 401:
+            return self._after_401(path, lambda: self._get(path, params), answer)
+        return answer
+
+    def post(self, path, json_body=None):
+        answer = self._post(path, json_body)
+        if answer[0] == 401:
+            return self._after_401(path, lambda: self._post(path, json_body), answer)
+        return answer
+
+    def _get(self, path, params=None):
         url = f"{BASE_URL}{path}"
         for attempt in range(1, RETRY_MAX + 2):
             elapsed = time.monotonic() - self._last_req
@@ -813,7 +877,7 @@ class Altegio:
                 time.sleep(5)
         return 0, {"error":"Max retries"}, 0
 
-    def post(self, path, json_body=None):
+    def _post(self, path, json_body=None):
         url = f"{BASE_URL}{path}"
         for attempt in range(1, RETRY_MAX + 2):
             elapsed = time.monotonic() - self._last_req
@@ -5691,10 +5755,35 @@ def _resolve_companies(sb):
         return []
 
 
-def _write_skipped_log(sb, company_id, reason):
-    """Запись статуса 'skipped' в b_sync_log (нет токенов / явно исключена)."""
+def _read_salon_tokens(sb, company_id):
+    """Свежая пара ключей салона из его строки: (ключ партнёра, ключ пользователя).
+
+    Ключ салона витрины часовой, сервер меняет его в строке раз в час (серия altegio_oauth),
+    а список салонов прогон читает один раз в начале: к салону, до которого очередь дошла
+    через час, ключ из начала прогона приходит уже мёртвым. Поэтому ключ перечитывается
+    перед каждым салоном и ещё раз — после отказа «нет доступа» (класс Altegio).
+    Возвращает None, если строку прочитать не удалось: решение, что делать без свежего
+    ключа, принимает вызывающий."""
+    try:
+        rows = (sb.client.table("b_company")
+                .select("altegio_partner_token,altegio_user_token")
+                .eq("company_id", company_id)
+                .limit(1).execute().data or [])
+    except Exception:
+        return None
+    if not rows:
+        return None
+    row = rows[0]
+    return ((row.get("altegio_partner_token") or P_TOKEN or "").strip(),
+            (row.get("altegio_user_token") or "").strip())
+
+
+def _write_skipped_log(sb, company_id, reason, status="skipped"):
+    """Запись салона, до загрузки которого дело не дошло, в b_sync_log: 'skipped' (нет токенов /
+    явно исключена) либо 'failed' — отказ «нет доступа» в предпроверке и после перечитанного
+    ключа: по 'failed' горит сигнал суперадмину «обмен падал сегодня»."""
     if DRY_RUN:
-        dry_log("synclog", f"SKIP company_id={company_id} reason={reason}")
+        dry_log("synclog", f"SKIP company_id={company_id} status={status} reason={reason}")
         return
     try:
         sync_type = "fast" if SYNC_MODE == "fast" else "sync"
@@ -5703,15 +5792,15 @@ def _write_skipped_log(sb, company_id, reason):
             "sync_type":    sync_type,
             "started_at":   now_iso(),
             "finished_at":  now_iso(),
-            "status":       "skipped",
+            "status":       status,
             "triggered_by": "github_actions" if GH_RUN_ID else "manual",
             "run_id":       GH_RUN_ID or None,
             "dry_run":      DRY_RUN,
             "error_details": reason,
         })
-        info("synclog", f"b_sync_log skipped company_id={company_id}: {reason}")
+        info("synclog", f"b_sync_log {status} company_id={company_id}: {reason}")
     except Exception as e:
-        warn("synclog", f"Не удалось записать skipped log: {e}")
+        warn("synclog", f"Не удалось записать {status} log: {e}")
 
 
 @etl_debug_log.guarded
@@ -5812,8 +5901,15 @@ def main():
         company_id    = company["company_id"]
         altegio_id    = str(company["altegio_company_id"])
         company_title = company.get("title", "?")
-        p_token       = (company.get("altegio_partner_token") or P_TOKEN or "").strip()
-        u_token       = (company.get("altegio_user_token")    or "").strip()
+        # Ключ — свежий, из строки салона прямо сейчас, а не из списка начала прогона: часовой
+        # ключ витрины к этому салону мог смениться (_read_salon_tokens). Не прочиталось —
+        # ключ из начала прогона, с предупреждением ниже, после сброса счётчиков салона.
+        fresh_tokens  = _read_salon_tokens(sb, company_id)
+        if fresh_tokens is not None:
+            p_token, u_token = fresh_tokens
+        else:
+            p_token   = (company.get("altegio_partner_token") or P_TOKEN or "").strip()
+            u_token   = (company.get("altegio_user_token")    or "").strip()
         etl_debug_log.set_company(company_id)    # номер салона в каждой строке отладочного журнала
 
         print(f"\n{'╔'+'═'*(W-2)+'╗'}")
@@ -5821,38 +5917,62 @@ def main():
         print(f"{'╚'+'═'*(W-2)+'╝'}")
 
         if not p_token or not u_token:
+            # Ключ был в начале прогона и стёрт к очереди салона — салон снял приложение посреди
+            # прогона: штатный исход, как отсев снявших приложение в начале (карточка NE4), а не
+            # ошибка настройки.
+            token_gone = (fresh_tokens is not None and p_token and not u_token
+                          and (company.get("altegio_user_token") or "").strip())
             missing = []
             if not p_token: missing.append("altegio_partner_token")
             if not u_token: missing.append("altegio_user_token")
-            reason = f"Не заданы в b_company: {', '.join(missing)}"
+            if token_gone:
+                reason = "Ключ пользователя стёрт во время прогона — приложение снято в Altegio"
+            else:
+                reason = f"Не заданы в b_company: {', '.join(missing)}"
             warn("main", f"Компания '{company_title}' (id={company_id}): {reason} — пропускаем")
             _write_skipped_log(sb, company_id, reason)
             _COMPANY_RESULTS.append({
                 "company_id": company_id, "title": company_title,
                 "altegio_id": altegio_id,
                 "status": "skipped", "reason": reason,
-                "stats": {}, "errors": 1, "warnings": 0,
+                "stats": {}, "errors": 0 if token_gone else 1,
+                "warnings": 1 if token_gone else 0,
             })
             continue
 
         _reset_state()
         _warn_bad_env()
+        if fresh_tokens is None:
+            warn("main", "ключ салона перед салоном не перечитался из базы — взят ключ "
+                         "из начала прогона")
         DATE_FROM = date_from_env
         DATE_TO   = date_to_env
         sync_id   = None
 
         try:
-            api = Altegio(altegio_id, p_token, u_token)
+            api = Altegio(altegio_id, p_token, u_token,
+                          reread=lambda cid=company_id: _read_salon_tokens(sb, cid))
             if not phase0_preflight(api, sb):
-                reason = (f"Preflight не пройден для altegio_id={altegio_id} — "
-                          f"API недоступен или компания не существует в Altegio")
-                warn("main", reason)
-                _write_skipped_log(sb, company_id, reason)
+                # Отказ «нет доступа» и после перечитанного ключа — ключ салона мёртв (у салона
+                # витрины — не сменился часовой ключ): это ошибка прогона, а не тихий пропуск,
+                # иначе все салоны витрины выпали бы из ночи при зелёном итоге.
+                refused = getattr(api, "auth_refused", 0) > 0
+                if refused:
+                    reason = (f"Preflight не пройден для altegio_id={altegio_id} — "
+                              f"Altegio отказал «нет доступа» (401) и после перечитанного ключа")
+                    total_errors += 1
+                else:
+                    reason = (f"Preflight не пройден для altegio_id={altegio_id} — "
+                              f"API недоступен или компания не существует в Altegio")
+                    warn("main", reason)
+                _write_skipped_log(sb, company_id, reason,
+                                   status="failed" if refused else "skipped")
                 _COMPANY_RESULTS.append({
                     "company_id": company_id, "title": company_title,
                     "altegio_id": altegio_id,
-                    "status": "skipped", "reason": reason,
-                    "stats": {}, "errors": 0, "warnings": 1,
+                    "status": "error" if refused else "skipped", "reason": reason,
+                    "stats": {}, "errors": 1 if refused else 0,
+                    "warnings": 0 if refused else 1,
                 })
                 _save_log(company_id)
                 continue
