@@ -316,29 +316,6 @@ _PROGRESS_THROTTLE = 2.0
 _GROUP_UPSERTED: int = 0
 
 # =============================================================================
-# LANGUAGE / TIMEZONE helpers  (ARCH-023 FR-13, FR-14)
-# =============================================================================
-
-POST_SOVIET_COUNTRIES = frozenset({
-    "Russia", "Belarus", "Kazakhstan", "Kyrgyzstan", "Tajikistan",
-    "Uzbekistan", "Armenia", "Georgia", "Ukraine", "Moldova",
-})
-
-# Те же страны кодом (серия data_altegio, блок 4, карточка 32V): страна приходит названием либо кодом,
-# как и в TS-близнеце `pickLanguage` (`shared/types/tenant-init.ts`, через общее чтение страны).
-POST_SOVIET_COUNTRY_CODES = frozenset({"RU", "BY", "KZ", "KG", "TJ", "UZ", "AM", "GE", "UA", "MD"})
-
-def pick_language(country: Optional[str]) -> Optional[str]:
-    """Выбор языка по стране Altegio (raw_data.country) — названием или кодом, без учёта регистра.
-    Постсоветские → 'ru', остальные → 'en', нет данных → None."""
-    if not country or not country.strip():
-        return None
-    c = country.strip()
-    if c.upper() in POST_SOVIET_COUNTRY_CODES:
-        return "ru"
-    return "ru" if c.lower() in {n.lower() for n in POST_SOVIET_COUNTRIES} else "en"
-
-# =============================================================================
 # CURRENCY helpers  (серия data_altegio, блок 4; карточка N49)
 # =============================================================================
 # Altegio о салоне шлёт только знак валюты (`currency_short_title`, «€»), кода не шлёт (проба
@@ -1857,7 +1834,6 @@ def phase1_company(api, sb):
     # ARCH-023 FR-13/FR-14: timezone_name и country из raw_data
     raw_tz = _validate_timezone(safe_str(d.get("timezone_name"), 64))
     raw_country = safe_str(d.get("country"), 100)
-    lang = pick_language(raw_country)
     if d and not raw_tz and d.get("timezone_name"):
         warn("company", f"invalid timezone_name for company: '{d.get('timezone_name')}'")
     # raw_data_sunset B4: профиль салона из Altegio в колонки (решение 1.2).
@@ -1889,25 +1865,24 @@ def phase1_company(api, sb):
     # один ответ Altegio.
     if raw_country is None:
         row.pop("country", None)
+    # Язык салона загрузка не пишет никогда (ARCH-102 FR-37): его ставит заведение салона
+    # (`pickLanguage`, `shared/types/tenant-init.ts`), дальше — сам салон. Строку, которую завела бы сама
+    # загрузка (ручной запуск по салону без записи у нас), база ставит на своё умолчание `ru`.
     # Защита пользовательских полей от перезаписи ETL'ом:
-    # default_language и timezone — пользовательские настройки SalonBI
-    # (владелец выбирает в онбординге / настройках), а не данные Altegio.
-    # Пишем их только при ПЕРВОМ запуске (когда в БД сейчас NULL).
-    # Если значение уже задано — оставляем как есть, даже если pick_language(country)
-    # или _validate_timezone(altegio_tz) рассчитали другое.
+    # timezone — пользовательская настройка SalonBI (владелец выбирает в онбординге /
+    # настройках), а не данные Altegio. Пишем его только при ПЕРВОМ запуске (когда в БД
+    # сейчас NULL). Если значение уже задано — оставляем как есть, даже если
+    # _validate_timezone(altegio_tz) рассчитал другое.
     # Долгосрочное решение — вынос в satellite b_company_settings
     # (parked_company_user_fields_satellite). См. также серию
     # prod_default_language_reverts_to_en (12.05.2026, авария на боевой, затронут один из наших салонов).
-    # Прежняя строка не прочиталась — что в ней поставлено, неизвестно: язык, пояс и валюту этим проходом не пишем
+    # Прежняя строка не прочиталась — что в ней поставлено, неизвестно: пояс и валюту этим проходом не пишем
     # вовсе (решение владельца 11 от 2026-12-13, вопрос о сбое чтения). Не пишем и ответ Altegio: по прошлому знаку
     # из него следующий проход отличает поставленное рукой, и новый знак при старом поле сбил бы это сравнение.
     existing, read_ok = sb.select_one("b_company", "altegio_company_id", safe_int(d.get("id")), with_status=True)
-    existing_lang = existing.get("default_language") if existing else None
     existing_tz = existing.get("timezone") if existing else None
     if read_ok and existing_tz is None and raw_tz is not None:
         row["timezone"] = raw_tz
-    if read_ok and existing_lang is None and lang is not None:
-        row["default_language"] = lang
     # Валюта (серия data_altegio, блок 4; ответ владельца 11 открытия серии; серия salon_currency, блок 1.1):
     # правка рукой не затирается без нового поля. Рукой правлено только то поле, что разошлось с тем, что
     # выгрузка записала бы по ПРОШЛОМУ знаку Altegio, — и только если первая загрузка из Altegio уже была: признак — ключ `id` в сохранённом ответе о салоне. У салона, заведённого с сайта
@@ -1918,7 +1893,7 @@ def phase1_company(api, sb):
     if not read_ok:
         row.pop("currency", None)
         row.pop("raw_data", None)
-        warn("company", "прежняя строка салона не прочиталась — язык, пояс, валюта и ответ Altegio не пишутся")
+        warn("company", "прежняя строка салона не прочиталась — пояс, валюта и ответ Altegio не пишутся")
     existing_currency = (existing.get("currency") or "").strip() if existing is not None else ""
     if existing_currency:
         prev_raw = existing.get("raw_data") if isinstance(existing.get("raw_data"), dict) else {}
