@@ -42,7 +42,7 @@ v2: добавлены calc_agg_* — заполнение b_agg_* таблиц 
 =============================================================================
 """
 
-import os, sys, time, json, datetime, math, traceback, re, bisect
+import os, sys, time, json, datetime, math, traceback, re
 
 # Писатель `etl` и тихий режим (etl/etl_debug_log.py). Подключается ПЕРВЫМ, до supabase: при
 # ETL_QUIET=1 здесь же подменяются sys.stdout и sys.stderr, и предупреждения пакета при импорте
@@ -139,13 +139,12 @@ _SYNC_LOG_ID: Optional[int] = None
 ATTENDANCE_COMPLETED = {1}      # 1 = пришёл
 ATTENDANCE_NOSHOW    = {-1}     # -1 = не пришёл
 
-# Аналитика Мессенджера (ARCH-034) — пороги и окна
-# Единый порог «медленно» 15 мин (I-9). КОПИЯ общего MESSENGER_SLOW_REPLY_SEC
-# (shared/constants/messenger-metrics.ts) — Python импортировать его не может.
-# При правке порога — править ОБА места, иначе светофор Пульса и колонка витрины разъедутся.
-MESSENGER_REPLY_THRESHOLD_SEC = 15 * 60
-MESSENGER_STITCH_WINDOW_SEC   = 48 * 3600   # окно сшивки вход→ответ [D, D+48ч] (ARCH-034 БЛОКЕР 1)
-MESSENGER_RECOMPUTE_DAYS      = 3           # инкремент вчера + хвост: пересчитываем последние 3 локальных дня
+# Аналитика Мессенджера (ARCH-034) — выбор окон ночи. Правила счёта итогов здесь НЕ живут: их одна
+# копия — функция базы b_fn_messenger_agg_compute (патч 682, ARCH-034 «Дополнение 2026-12-15», FR-9),
+# пишет итоги b_fn_messenger_agg_recompute; ночь только выбирает дни и зовёт её.
+MESSENGER_RECOMPUTE_DAYS      = 3           # хвост: последние 3 местных дня по вчерашний. Окно ответа на
+                                            # вопрос дня D (48 ч) закрывается к местной полуночи D+3 — оттого
+                                            # и хвост из трёх ночей, и порог созревания догона (FR-10)
 MESSENGER_BACKFILL_DAYS       = 14          # самолечащееся окно: до N самых поздних ещё не
                                             # посчитанных дней за ночь — витрина постепенно
                                             # догоняет начало переписки (решение владельца 1.2,
@@ -156,15 +155,6 @@ MESSENGER_BACKFILL_DAYS       = 14          # самолечащееся окн�
                                             # ночей до начала, существенные май/июнь — за ~4 ночи.
                                             # При 100+ салонах держим скромным (бэкфилл нужен лишь
                                             # компаниям с длинной непосчитанной историей, разово).
-# Окно тишины «пока никто не отвечал» (ARCH-068 FR-27), минуты. ВТОРАЯ ЗАПИСЬ
-# AMI_DUTY.NOBODY_QUIET_MIN (server/lib/defaults.ts) — Python импортировать её не может.
-# Правится вместе с ней, иначе «пока никто не отвечал» в отчёте и правило дежурства будут
-# мерить разные полчаса (флаг 2 ARCH-068).
-MESSENGER_ALONE_QUIET_MIN     = 30
-# Запас по времени отметки черновика Ами (FR-26): ссылку на отправленное сообщение ставит та же
-# ручка отправки сразу после записи сообщения, поэтому `resolved_at` черновика не раньше
-# `event_at` сообщения и позже него на мгновения. Запас лишь страхует верхнюю границу выборки.
-MESSENGER_COPILOT_LINK_SLACK_SEC = 3600
 
 # =============================================================================
 # LOGGER
@@ -2236,8 +2226,9 @@ def calc_agg_staff_summary(sb_client: SupabaseClient, company_id: int,
 
 def _messenger_company_tz(sb_client: SupabaseClient, company_id: int):
     """
-    Часовой пояс компании из b_company (нарезка суток в tz, ARCH-034 п.3).
-    Валидация через zoneinfo; fallback Asia/Nicosia (дефолт колонки), затем UTC.
+    Часовой пояс компании из b_company — для «вчера» и порога созревания (FR-10) ночи.
+    Валидация через zoneinfo; fallback Asia/Nicosia (дефолт колонки), затем UTC. Сутки окна режет
+    функция базы своей записью того же порядка (b_fn_messenger_agg_tz, ARCH-034 Д.5 п. 11, Д.6 п. 2).
     Читаем tz с нуля — в b_calc_metrics нет своей tz-утилиты (D-006).
     """
     from zoneinfo import ZoneInfo
@@ -2275,216 +2266,6 @@ def _parse_event_at(raw: Optional[str]) -> Optional[datetime.datetime]:
     return dt
 
 
-def _classify_responder(sent_by_kind: Optional[str],
-                        sent_by_user_id: Optional[str],
-                        copilot_sent: bool = False) -> Optional[str]:
-    """
-    Кто отдал ответ → responder_ref (ARCH-034 «Классификация отвечающего», I-16).
-    None = исключить из расчёта (broadcast, I-15).
-      отправлено по подсказке Ами без правки → 'ami_copilot' (ARCH-068 FR-26): сообщение, на
-                                которое ссылается черновик Ами со статусом 'sent' (copilot_sent);
-      admin / operator_device → uuid живого (нет uuid → 'system' catch-all, D-001);
-      ai / chain              → 'ami';
-      system / NULL / прочее   → 'system' (catch-all неживых/не-Ами).
-    Отправка с правкой ('edited') остаётся ответом сотрудника. Отвечающего 'ami_copilot' сервер
-    сливает в строку 'ami' таблицы «Команда» отчёта (FR-29), а «обычно отвечаем» и «ждали дольше
-    15 мин» берут его наравне с сотрудниками (FR-32).
-    Сырой автор 'system' сюда из сшивки пар не доходит: его отсеивает
-    _outbound_is_not_reply (ARCH-057 FR-22) до вызова.
-    emulator/historical отсеяны выше флагами is_test/is_simulated/is_historical.
-    responder_ref НИКОГДА не NULL (компонент PK витрины).
-    """
-    kind = (sent_by_kind or "").strip()
-    if kind == "broadcast":
-        return None
-    if copilot_sent:
-        return "ami_copilot"
-    if kind in ("admin", "operator_device"):
-        return str(sent_by_user_id) if sent_by_user_id else "system"
-    if kind in ("ai", "chain"):
-        return "ami"
-    return "system"
-
-
-# Статусы исходящего, которое не ушло (ARCH-061 FR-29): не отправилось ('failed') или сознательно
-# не отправлено ('skipped'). Хозяин перечня — server/services/dialog-needs-attention.ts,
-# NOT_DELIVERED_STATUSES; здесь его вторая запись, правится вместе с ним.
-_NOT_DELIVERED_STATUSES = ("failed", "skipped")
-
-
-def _outbound_is_not_reply(sent_by_kind: Optional[str],
-                           status: Optional[str]) -> bool:
-    """
-    Исходящее не считается ответом (ARCH-057 FR-22, инвариант И-11) — ВТОРАЯ ЗАПИСЬ определения.
-
-    Первая запись живёт на сервере: server/services/dialog-needs-attention.ts
-    (outboundNotAReplySql / isOutboundNotAReply) — исходящее автора 'system' без гасящей метки
-    очереди отправок; неушедшее (статус из NOT_DELIVERED_STATUSES, любого автора; ARCH-061 FR-29)
-    ответом там не считает правило «ждёт ответа» (realReplyQuenchSql). Меняешь определение там —
-    правь и здесь, и наоборот.
-
-    Неушедшее: статус 'failed' или 'skipped' (_NOT_DELIVERED_STATUSES) — ответом не считается
-    любого автора, как в правиле «ждёт ответа» фасада. Ответ в пути ('queued') ответом остаётся. Статуса нет (None) —
-    судится только автор, как до FR-29.
-
-    По автору правило короче: ночной расчёт метки очереди не читает. Поэтому не ответом считается
-    ВСЯКОЕ исходящее с сырым автором 'system' — и фраза передачи, и фраза отказа после
-    несостоявшегося действия, и переспрос номера. На экране переспрос номера отметку «ждёт ответа»
-    гасит, здесь — нет: расхождение названо и принято в FR-22 (переспрос — не ответ команды).
-
-    Судится СЫРОЙ автор, до _classify_responder: в общий разряд отвечающего 'system' там же
-    попадают исходящие без автора (NULL) и ответы с телефона без пользователя — они ответами
-    остаются, и это правило их не трогает.
-    """
-    if (status or "").strip() in _NOT_DELIVERED_STATUSES:
-        return True
-    return (sent_by_kind or "").strip() == "system"
-
-
-def _fetch_messenger_events(sb_client: SupabaseClient, ph: str, company_id: int,
-                            since_iso: str, until_iso: str) -> tuple:
-    """
-    Постраничная выборка b_comm_event в окне event_at ∈ [since, until].
-
-    Возвращает (события, выборка_удалась). Признак успеха ОБЯЗАТЕЛЕН: раньше при
-    сбое (нет колонки после релиза раньше патча, таймаут, 5xx PostgREST) функция
-    отдавала пустой/частичный список молча, а вызывающий не мог отличить «сообщений
-    не было» от «прочитать не смогли» — и записывал в витрины НУЛИ поверх реальных
-    цифр. Обнулённые дни считаются посчитанными → самолечащееся окно к ним больше
-    не возвращается: порча тихая и невосстановимая без ручного пересчёта.
-    При выборка_удалась=False вызывающий обязан пропустить окно БЕЗ записи.
-
-    Порядок чтения уникален: event_at, затем первичный ключ id (webhook_kinds блок 2.3а,
-    ответ владельца 31). Одного event_at мало — у сообщений одной секунды он совпадает,
-    и страницы .range() при равных значениях пропускают и повторяют строки (тот же
-    изъян, что у чтения визитов, см. sb_fetch_all).
-    """
-    rows: List[dict] = []
-    offset, PAGE = 0, 1000
-    # status — для отсева неушедших исходящих (_outbound_is_not_reply, ARCH-061 FR-29);
-    # id — для опознания ответа по подсказке Ами (_fetch_copilot_sent_event_ids, ARCH-068 FR-26).
-    cols = ("id,channel_type,recipient_uid,direction,reply_required,"
-            "sent_by_kind,sent_by_user_id,status,event_at,is_test,is_simulated,is_historical")
-    while True:
-        t0 = time.monotonic()
-        try:
-            resp = (sb_client.table("b_comm_event").select(cols)
-                    .eq("company_id", company_id)
-                    .gte("event_at", since_iso).lte("event_at", until_iso)
-                    .order("event_at")
-                    .order("id")               # PRIMARY KEY b_comm_event_pkey (id)
-                    .range(offset, offset + PAGE - 1).execute())
-        except Exception as e:
-            err(ph, f"messenger events fetch offset={offset}: {e}")
-            return (rows, False)           # выборка неполна — писать витрины НЕЛЬЗЯ
-        ms = (time.monotonic() - t0) * 1000
-        batch = resp.data or []
-        sb_log(ph, "b_comm_event", f"SELECT msg [{offset}..{offset+len(batch)-1}]",
-               len(batch), ms)
-        rows.extend(batch)
-        if len(batch) < PAGE:
-            break
-        offset += PAGE
-    return (rows, True)
-
-
-def _fetch_copilot_sent_event_ids(sb_client: SupabaseClient, ph: str, company_id: int,
-                                  since_iso: str, until_iso: str) -> tuple:
-    """
-    Номера сообщений окна, отправленных по подсказке Ами без правки (ARCH-068 FR-26): черновик
-    Ами со статусом 'sent' и ссылкой на отправленное сообщение (`sent_comm_event_id`). Отправка
-    с правкой ставит ту же ссылку со статусом 'edited' — она ответ сотрудника и сюда не входит;
-    исполненная карточка действия — 'sent' без ссылки, её отсекает условие на ссылку.
-
-    Одно постраничное чтение на салон и окно: черновики, решённые от начала окна выборки событий
-    до его конца с запасом MESSENGER_COPILOT_LINK_SLACK_SEC. Ссылку ставит только ручка отправки
-    черновика (`markDraftSent`), сразу после записи сообщения, так что `resolved_at` черновика
-    лежит рядом с `event_at` сообщения и не раньше него.
-
-    Возвращает (номера, чтение_удалось). При чтение_удалось=False вызывающий обязан пропустить
-    окно БЕЗ записи: иначе ответы по подсказке молча записались бы сотрудникам.
-    """
-    ids: set = set()
-    until_dt = _parse_event_at(until_iso)
-    upper_iso = ((until_dt + datetime.timedelta(seconds=MESSENGER_COPILOT_LINK_SLACK_SEC)).isoformat()
-                 if until_dt else until_iso)
-    offset, PAGE = 0, 1000
-    while True:
-        t0 = time.monotonic()
-        try:
-            resp = (sb_client.table("b_ami_copilot_draft").select("id,sent_comm_event_id")
-                    .eq("company_id", company_id)
-                    .eq("status", "sent")
-                    .not_.is_("sent_comm_event_id", "null")
-                    .gte("resolved_at", since_iso).lte("resolved_at", upper_iso)
-                    .order("id")
-                    .range(offset, offset + PAGE - 1).execute())
-        except Exception as e:
-            err(ph, f"copilot drafts fetch offset={offset}: {e}")
-            return (ids, False)
-        ms = (time.monotonic() - t0) * 1000
-        batch = resp.data or []
-        sb_log(ph, "b_ami_copilot_draft", f"SELECT sent [{offset}..{offset+len(batch)-1}]",
-               len(batch), ms)
-        for r in batch:
-            ref = r.get("sent_comm_event_id")
-            if ref is not None:
-                ids.add(int(ref))
-        if len(batch) < PAGE:
-            break
-        offset += PAGE
-    return (ids, True)
-
-
-# Мост версий ночного расчёта (ARCH-068 FR-28): поля витрины по отвечающим, которых может не быть.
-_MESSENGER_NEW_FIELDS = ("replies_alone_count", "replies_by_hour")
-# Пишутся ли они в этом прогоне: None — ещё не пробовали, True — легли, False — доступ к данным
-# их не знает, строки идут без них до конца прогона (схема посреди прогона не меняется).
-_MESSENGER_NEW_FIELDS_WRITABLE: Optional[bool] = None
-
-
-def _upsert_messenger_responder(sb_client: SupabaseClient, ph: str, rows: list) -> int:
-    """
-    Запись витрины по отвечающим с мостом версий (ARCH-068 FR-28): строки пишутся с новыми
-    полями; доступ к данным отказал именно из-за них — те же строки пишутся без них, как до FR-27,
-    и до конца прогона новые поля больше не пробуются.
-
-    Мост судит по отказу записи, а не по пробному чтению: чтение колонки доступ к данным передаёт
-    базе как есть, а запись сверяет поля со своим кешем схемы. Поля есть в базе, а кеш их не знает
-    (на самостоятельных базах разработки и стейджинга кеш не перечитывается сам после патча) — чтение
-    проходит, запись отказывает; судя по чтению, расчёт уронил бы строки окна, уже снятые перед
-    записью. Отказ по любой другой причине — ошибка, как у _agg_upsert.
-    """
-    global _MESSENGER_NEW_FIELDS_WRITABLE
-    table, conflict = "b_agg_messenger_responder_daily", "company_id,day,responder_ref"
-
-    def bare(rs: list) -> list:
-        return [{k: v for k, v in r.items() if k not in _MESSENGER_NEW_FIELDS} for r in rs]
-
-    if _MESSENGER_NEW_FIELDS_WRITABLE is False:
-        return _agg_upsert(sb_client, ph, table, bare(rows), conflict)
-    if not rows or DRY_RUN:
-        return _agg_upsert(sb_client, ph, table, rows, conflict)
-    t0 = time.monotonic()
-    try:
-        resp = sb_client.table(table).upsert(rows, on_conflict=conflict).execute()
-    except Exception as e:
-        msg = str(e)
-        if not (any(f in msg for f in _MESSENGER_NEW_FIELDS)
-                and ("42703" in msg or "PGRST204" in msg or "does not exist" in msg)):
-            err(ph, f"agg upsert {table}: {e}")
-            return 0
-        _MESSENGER_NEW_FIELDS_WRITABLE = False
-        warn(ph, "поля replies_alone_count / replies_by_hour не приняты доступом к данным (база без "
-                 "патча 582 либо кеш схемы не перечитан) — строки по отвечающим пишутся без них; "
-                 f"отказ: {msg[:300]}")
-        return _agg_upsert(sb_client, ph, table, bare(rows), conflict)
-    _MESSENGER_NEW_FIELDS_WRITABLE = True
-    n = len(resp.data) if resp.data else len(rows)
-    sb_log(ph, table, "UPSERT", n, (time.monotonic() - t0) * 1000)
-    return n
-
-
 def _messenger_first_event_day(sb_client: SupabaseClient, ph: str, company_id: int,
                                tz) -> Optional[datetime.date]:
     """
@@ -2512,29 +2293,47 @@ def _messenger_first_event_day(sb_client: SupabaseClient, ph: str, company_id: i
 
 
 def _messenger_filled_days(sb_client: SupabaseClient, ph: str,
-                           company_id: int) -> set:
+                           company_id: int, tz) -> set:
     """
-    Край витрины как точное множество уже посчитанных дней. Дневная витрина
-    крошечная (одна строка на день, даже нулевой) → одна дешёвая выборка одной
-    колонки. Множество (а не MIN/MAX/COUNT) ловит и дыры ВНУТРИ периода (простой
-    ETL несколько ночей), а не только отставшую голову — нужно для чанкового
-    бэкфилла (решение 1.2): он должен точно знать, какие дни ещё пусты.
+    Край витрины — множество дней, посчитанных ПОСЛЕ СОЗРЕВАНИЯ (ARCH-034 FR-10): строка дня в
+    дневной витрине записана (`computed_at`) не раньше местной полуночи дня D+MESSENGER_RECOMPUTE_DAYS —
+    к ней окно ответа на вопросы дня закрылось. Строку дня теперь пишет и открытие отчёта или Пульса,
+    днём, по недозревшему дню; такой день для догона — пропущенный, иначе, выпав из хвоста после
+    нескольких несостоявшихся ночей, он остался бы недосчитанным навсегда. Пустая или неразборчивая
+    отметка — тоже пропущенный: лишний пересчёт безвреден.
+
+    Множество (а не MIN/MAX/COUNT) ловит и дыры ВНУТРИ периода (простой ETL несколько ночей), а не
+    только отставшую голову — нужно догону: он должен точно знать, какие дни ещё не посчитаны.
+    Чтение листается страницами: служба данных отдаёт не больше 1000 строк за раз, а у салона
+    с историей длиннее трёх лет строк дней больше. Порядок по дню уникален внутри салона
+    (первичный ключ company_id, day). Сбой чтения — пустое множество и ошибка в журнале: догон
+    возьмёт самые поздние дни ниже хвоста, лишний пересчёт безвреден.
     """
     days: set = set()
-    try:
-        resp = (sb_client.table("b_agg_messenger_daily").select("day")
-                .eq("company_id", company_id).execute())
-    except Exception as e:
-        err(ph, f"frontier filled days: {e}")
-        return days
-    for r in (resp.data or []):
-        raw = r.get("day")
-        if not raw:
-            continue
+    offset, PAGE = 0, 1000
+    while True:
         try:
-            days.add(datetime.date.fromisoformat(raw))
-        except (ValueError, TypeError):
-            continue
+            resp = (sb_client.table("b_agg_messenger_daily").select("day,computed_at")
+                    .eq("company_id", company_id)
+                    .order("day")
+                    .range(offset, offset + PAGE - 1).execute())
+        except Exception as e:
+            err(ph, f"frontier filled days offset={offset}: {e}")
+            return set()
+        batch = resp.data or []
+        for r in batch:
+            try:
+                day = datetime.date.fromisoformat(r.get("day") or "")
+            except (ValueError, TypeError):
+                continue
+            computed = _parse_event_at(r.get("computed_at"))
+            mature = datetime.datetime.combine(
+                day + datetime.timedelta(days=MESSENGER_RECOMPUTE_DAYS), datetime.time(0, 0), tzinfo=tz)
+            if computed is not None and computed >= mature:
+                days.add(day)
+        if len(batch) < PAGE:
+            break
+        offset += PAGE
     return days
 
 
@@ -2584,244 +2383,65 @@ def _messenger_recompute_windows(first_day: datetime.date, yesterday: datetime.d
 
 
 def _recompute_messenger_window(sb_client: SupabaseClient, ph: str, company_id: int,
-                                tz, w_start: datetime.date, w_end: datetime.date) -> tuple:
+                                w_start: datetime.date, w_end: datetime.date) -> tuple:
     """
-    Пересчёт обеих витрин Мессенджера для непрерывного окна локальных дней
-    [w_start..w_end] (ARCH-034 «Алгоритм сшивки и нарезки суток»).
+    Пересчёт обеих витрин Мессенджера за непрерывное окно местных дней [w_start..w_end] — вызовом
+    функции базы через службу данных (ARCH-034 «Дополнение 2026-12-15», FR-9, Д.4). Правила счёта —
+    функция b_fn_messenger_agg_compute (патч 682); запись под замком салона одной транзакцией —
+    b_fn_messenger_agg_recompute. Сутки функция режет поясом салона сама.
 
-    Алгоритм сшивки:
-      • Пара = входящее с вердиктом reply_required дня D → ПЕРВЫЙ последующий
-        исходящий в том же диалоге (channel_type, recipient_uid) в окне [D, D+48ч];
-        метрика атрибутируется к дню D входящего (не к дню ответа).
-      • Сутки режутся в tz компании (не UTC) — day = локальная дата.
+    Сухой прогон зовёт функцию счёта — она только читает — и ничего не пишет.
+    Сбой вызова (функции нет в базе, нет права, ошибка в теле) — окно не пишется: запись и счёт идут
+    одной транзакцией базы, прежние строки целы (Д.7). Обрыв ожидания на стороне клиента транзакцию
+    в базе не отменяет — окно может и записаться, тогда верными строками. В обоих случаях ошибка
+    уходит в журнал задания, и строка расчёта салона станет «сбой». Хвост пересчитается следующей
+    ночью, дни ниже хвоста возьмёт догон.
 
-    Модель «ответа» (исполнительское решение, согласовано с типами ARCH):
-      reply = один отвеченный вопрос. replies_count = «отвечено вопросов»
-      (= questions_asked − questions_unanswered); responder = автор первого
-      ответа. Σ replies_count по отвечающим = replies_count дня (I-16);
-      latency_samples = латентности тех же пар (для медианы percentile_cont, I-8).
-
-    Ответ по подсказке Ами без правки — отвечающий 'ami_copilot' (ARCH-068 FR-26): номера таких
-    сообщений читаются одним запросом на окно (_fetch_copilot_sent_event_ids); чтение не удалось —
-    окно пропускается целиком, как при сбое выборки событий.
-
-    Два поля витрины по отвечающим (ARCH-068 FR-27) — в каждую строку, которую пишем, числами:
-      • replies_alone_count — ответы с сырым автором 'ai', перед которыми за
-        MESSENGER_ALONE_QUIET_MIN минут не было ни одного ушедшего исходящего салона
-        ('admin' / 'operator_device', не исторического, не тестового, не симуляции) ни в одном
-        разговоре салона. Выборка событий для этого начинается на окно тишины раньше окна дней;
-      • replies_by_hour — 24 числа: ответы по местному часу салона в момент ответа (переход на
-        летнее время ничего не пересчитывает — час берётся местный).
-    Поля не приняты доступом к данным — строки пишутся без них (мост FR-28,
-    _upsert_messenger_responder).
-
-    Исключения (I-15): is_test / is_simulated / is_historical + broadcast. Этот же отбор
-    по признакам события — отбор симуляции витрины (ARCH-068 И-8).
-    Не ответ (ARCH-057 FR-22, ARCH-061 FR-29): исходящее с сырым автором 'system' и неушедшее
-    исходящее (failed / skipped) — _outbound_is_not_reply.
-    Выборка событий ограничена этим окном (+48ч на дозревание ответов), а не всей
-    историей — поэтому бэкфилл-чанк остаётся дешёвым.
     Возвращает (вопросов, ответов, строк_daily, строк_responder).
     """
-    target_days = [w_start + datetime.timedelta(days=k)
-                   for k in range((w_end - w_start).days + 1)]
-    target_day_set = set(target_days)
-
-    # Окно выборки: с локальной полуночи w_start (в UTC) минус окно тишины (FR-27: исходящие
-    # салона перед первыми ответами окна) до конца дозревания ответов на вопросы w_end (+48ч),
-    # но не позже «сейчас». Вопросы раньше полуночи w_start не в окне дней и отсеиваются ниже.
-    since_local = (datetime.datetime.combine(w_start, datetime.time(0, 0), tzinfo=tz)
-                   - datetime.timedelta(minutes=MESSENGER_ALONE_QUIET_MIN))
-    since_iso = since_local.astimezone(datetime.timezone.utc).isoformat()
-    until_local = (datetime.datetime.combine(w_end, datetime.time(0, 0), tzinfo=tz)
-                   + datetime.timedelta(days=1, seconds=MESSENGER_STITCH_WINDOW_SEC))
-    until_dt = min(until_local.astimezone(datetime.timezone.utc),
-                   datetime.datetime.now(datetime.timezone.utc))
-    until_iso = until_dt.isoformat()
-
-    events, fetch_ok = _fetch_messenger_events(sb_client, ph, company_id, since_iso, until_iso)
-    if not fetch_ok:
-        # Выборка не удалась (колонки нет / таймаут / 5xx). Пустой результат здесь НЕ
-        # означает «сообщений не было» — записать нули значило бы стереть уже посчитанные
-        # дни без возможности самолечения. Окно пропускаем целиком: витрина остаётся с
-        # прежними цифрами, ошибка уже залогирована (err → _ERRORS → ненулевой exit).
-        warn(ph, f"окно [{w_start}..{w_end}]: выборка событий не удалась — окно ПРОПУЩЕНО, витрины не тронуты")
+    args = {"p_company_id": company_id, "p_from": w_start.isoformat(), "p_to": w_end.isoformat()}
+    fn = "b_fn_messenger_agg_compute" if DRY_RUN else "b_fn_messenger_agg_recompute"
+    t0 = time.monotonic()
+    try:
+        rows = sb_client.rpc(fn, args).execute().data or []
+    except Exception as e:
+        err(ph, f"окно [{w_start}..{w_end}]: вызов {fn}: {e}")
         return (0, 0, 0, 0)
-    copilot_ids, copilot_ok = _fetch_copilot_sent_event_ids(sb_client, ph, company_id, since_iso, until_iso)
-    if not copilot_ok:
-        # FR-26: без номеров ответов по подсказке они записались бы сотрудникам, а витрина
-        # считала бы эти дни посчитанными. Окно пропускаем целиком, ошибка уже в журнале задания;
-        # хвост пересчитается следующей ночью, пропущенные дни ниже хвоста догонит самотёк.
-        warn(ph, f"окно [{w_start}..{w_end}]: чтение подсказок Ами не удалось — окно ПРОПУЩЕНО, витрины не тронуты")
-        return (0, 0, 0, 0)
-    info(ph, f"окно [{w_start}..{w_end}]: событий={len(events)} ответов_по_подсказке={len(copilot_ids)}")
-
-    # ── Нормализация + отсев (I-15) + раскладка по диалогам ──────────────
-    # dialogs[(channel, uid)] = {"questions": [(ts, local_day)], "answers": [(ts, ref, raw_kind)]}
-    # salon_out — моменты ушедших исходящих салона во всех разговорах (FR-27, «пока никто не отвечал»).
-    dialogs: Dict[tuple, Dict[str, list]] = {}
-    salon_out: List[datetime.datetime] = []
-    for ev in events:
-        if ev.get("is_test") or ev.get("is_simulated") or ev.get("is_historical"):
-            continue
-        ts = _parse_event_at(ev.get("event_at"))
-        if ts is None:
-            continue
-        raw_kind = (ev.get("sent_by_kind") or "").strip()
-        if (ev.get("direction") == "outbound" and raw_kind in ("admin", "operator_device")
-                and (ev.get("status") or "").strip() not in _NOT_DELIVERED_STATUSES):
-            salon_out.append(ts)
-        ch  = ev.get("channel_type")
-        uid = ev.get("recipient_uid")
-        if not ch or not uid:              # без ключа диалога не сшить (звонки/легаси)
-            continue
-        d = dialogs.setdefault((ch, uid), {"questions": [], "answers": []})
-        direction = ev.get("direction")
-        if direction == "inbound":
-            # «Вопрос» = НЕИЗМЕНЯЕМЫЙ вердикт reply_required, не гаснущая отметка
-            # needs_reply. needs_reply — оперативное состояние («висит без ответа»):
-            # оно гаснет, когда оператор отвечает через Мессенджер, и вместе с красной
-            # точкой стирает сам факт «клиент спросил» — из-за этого в отчёте «Команда»
-            # оставались только ответы, прошедшие МИМО системы (серия
-            # messenger_reply_metrics). reply_required выносится один раз при
-            # классификации и больше не меняется.
-            # NULL = вердикта нет (сообщения до 14.07.2026 + невосстановимые после
-            # бэкфилла) — такое сообщение вопросом НЕ считаем, не догадываемся.
-            if ev.get("reply_required") is True:
-                d["questions"].append((ts, ts.astimezone(tz).date()))
-        elif direction == "outbound":
-            # FR-22: фраза системы первым ответом не берётся — вопрос остаётся без ответа
-            # до настоящего. ARCH-061 FR-29: неушедшее исходящее (failed / skipped) — тоже.
-            # Отсев по сырому автору и статусу, ДО классификации отвечающего.
-            if _outbound_is_not_reply(ev.get("sent_by_kind"), ev.get("status")):
-                continue
-            ref = _classify_responder(ev.get("sent_by_kind"), ev.get("sent_by_user_id"),
-                                      copilot_sent=ev.get("id") is not None
-                                      and int(ev["id"]) in copilot_ids)
-            if ref is None:                # broadcast — не ответ (I-15)
-                continue
-            d["answers"].append((ts, ref, raw_kind))
-
-    salon_out.sort()
-    quiet = datetime.timedelta(minutes=MESSENGER_ALONE_QUIET_MIN)
-
-    def _salon_quiet_before(a_ts: datetime.datetime) -> bool:
-        """FR-27: за окно тишины до ответа [a_ts − окно, a_ts) салон не отправил ни одного исходящего."""
-        i = bisect.bisect_left(salon_out, a_ts - quiet)
-        return i >= len(salon_out) or salon_out[i] >= a_ts
-
-    # ── Сшивка пар + агрегация по дням ──────────────────────────────────
-    daily: Dict[datetime.date, dict] = {
-        d: {"asked": 0, "unanswered": 0, "replies": 0, "over": 0, "samples": []}
-        for d in target_days
-    }
-    # (day, ref) -> {"replies": int, "samples": [int], "alone": int, "by_hour": [24 × int]}
-    resp_acc: Dict[tuple, dict] = {}
-
-    for _key, d in dialogs.items():
-        answers = sorted(d["answers"], key=lambda a: a[0])
-        for q_ts, q_day in d["questions"]:
-            if q_day not in target_day_set:
-                continue                    # вне окна пересчёта — не наш день
-            bucket = daily[q_day]
-            bucket["asked"] += 1
-            limit = q_ts + datetime.timedelta(seconds=MESSENGER_STITCH_WINDOW_SEC)
-            ans = None
-            for a_ts, a_ref, a_kind in answers:
-                if a_ts <= q_ts:
-                    continue
-                if a_ts > limit:
-                    break                   # answers отсортированы — дальше только позже
-                ans = (a_ts, a_ref, a_kind)
-                break
-            if ans is None:
-                bucket["unanswered"] += 1
-                continue
-            a_ts, a_ref, a_kind = ans
-            latency = max(0, int(round((a_ts - q_ts).total_seconds())))
-            bucket["replies"] += 1
-            bucket["samples"].append(latency)
-            if latency > MESSENGER_REPLY_THRESHOLD_SEC:
-                bucket["over"] += 1
-            slot = resp_acc.setdefault((q_day, a_ref),
-                                       {"replies": 0, "samples": [], "alone": 0, "by_hour": [0] * 24})
-            slot["replies"] += 1
-            slot["samples"].append(latency)
-            slot["by_hour"][a_ts.astimezone(tz).hour] += 1
-            if a_kind == "ai" and _salon_quiet_before(a_ts):
-                slot["alone"] += 1
-
-    # ── Строки витрин ────────────────────────────────────────────────────
-    daily_rows = [{
-        "company_id":             company_id,
-        "day":                    day.isoformat(),
-        "questions_asked":        b["asked"],
-        "questions_unanswered":   b["unanswered"],
-        "replies_count":          b["replies"],
-        "replies_over_threshold": b["over"],
-        "latency_samples":        b["samples"],
-        "computed_at":            now_iso(),
-    } for day, b in ((d, daily[d]) for d in target_days)]
-
-    resp_rows = [{
-        "company_id":          company_id,
-        "day":                 day.isoformat(),
-        "responder_ref":       ref,
-        "replies_count":       v["replies"],
-        "latency_samples":     v["samples"],
-        "replies_alone_count": v["alone"],
-        "replies_by_hour":     v["by_hour"],
-        "computed_at":         now_iso(),
-    } for (day, ref), v in resp_acc.items()]
-
-    # Контроль инварианта I-16 перед записью: Σ responder.replies == daily.replies
-    for day in target_days:
-        s = sum(v["replies"] for (dd, _r), v in resp_acc.items() if dd == day)
-        if s != daily[day]["replies"]:
-            warn(ph, f"I-16 рассинхрон day={day}: Σresponder={s} != daily={daily[day]['replies']}")
-
-    q_sum = sum(b["asked"] for b in daily.values())
-    r_sum = sum(b["replies"] for b in daily.values())
+    ms = (time.monotonic() - t0) * 1000
 
     if DRY_RUN:
-        dry_log(ph, f"SKIP окно [{w_start}..{w_end}] (daily={len(daily_rows)}, responder={len(resp_rows)})")
-        return (q_sum, r_sum, len(daily_rows), len(resp_rows))
+        daily = [r for r in rows if r.get("kind") == "daily"]
+        resp = [r for r in rows if r.get("kind") == "responder"]
+        q_sum = sum(int(r.get("questions_asked") or 0) for r in daily)
+        r_sum = sum(int(r.get("replies_count") or 0) for r in daily)
+        sb_log(ph, fn, f"RPC [{w_start}..{w_end}]", len(rows), ms)
+        dry_log(ph, f"SKIP окно [{w_start}..{w_end}] (daily={len(daily)}, responder={len(resp)})")
+        return (q_sum, r_sum, len(daily), len(resp))
 
-    # Переписываем окно: сначала чистим responder-строки этих дней (набор
-    # отвечающих может сократиться — upsert не удаляет «осиротевшие»), затем
-    # вставляем актуальные. daily — upsert по PK (одна строка на день).
-    day_iso = [d.isoformat() for d in target_days]
-    try:
-        t0 = time.monotonic()
-        sb_client.table("b_agg_messenger_responder_daily").delete() \
-            .eq("company_id", company_id).in_("day", day_iso).execute()
-        sb_log(ph, "b_agg_messenger_responder_daily", "DELETE tail", 0,
-               (time.monotonic() - t0) * 1000)
-    except Exception as e:
-        err(ph, f"delete responder tail [{w_start}..{w_end}]: {e}")
-
-    n_daily = _agg_upsert(sb_client, ph, "b_agg_messenger_daily",
-                          daily_rows, "company_id,day")
-    n_resp = _upsert_messenger_responder(sb_client, ph, resp_rows)
-    return (q_sum, r_sum, n_daily, n_resp)
+    row = rows[0] if rows else {}
+    n_daily = int(row.get("daily_rows") or 0)
+    n_resp = int(row.get("responder_rows") or 0)
+    sb_log(ph, fn, f"RPC [{w_start}..{w_end}]", n_daily + n_resp, ms)
+    return (int(row.get("questions") or 0), int(row.get("replies") or 0), n_daily, n_resp)
 
 
 def calc_agg_messenger(sb_client: SupabaseClient, company_id: int) -> None:
     """
-    ARCH-034: ночной расчёт двух посуточных витрин Мессенджера — оркестратор
-    самолечащегося окна.
+    ARCH-034: ночной пересчёт двух посуточных витрин Мессенджера — выбор окон самолечащегося
+    пересчёта и вызов функции базы на каждое окно. Имя точки входа держат пробы
+    scripts/etl-silent-check.py и scripts/etl-shard-check.py — они подменяют её по имени.
 
     Каждую ночь, на компанию, два дешёвых чтения определяют, что пересчитать:
-      1. Якорь — MIN(event_at): локальная дата начала переписки (first_day).
-      2. Край витрины — множество уже посчитанных дней.
-    Отсюда строится список окон пересчёта (_messenger_recompute_windows):
-    всегда хвост последних дней + один бэкфилл-чанк до MESSENGER_BACKFILL_DAYS
-    самых поздних пропущенных дней. За несколько ночей витрина догоняет
-    first_day; решение 3.1 (бэкфилл исключает historical) гарантирует, что
-    органика никогда не предшествует установленному началу — голову не нужно
-    перепроверять вечно.
+      1. Якорь — MIN(event_at): местная дата начала переписки (first_day).
+      2. Край витрины — множество дней, посчитанных после созревания (FR-10).
+    Отсюда строится список окон пересчёта (_messenger_recompute_windows): всегда хвост последних
+    дней + один кусок догона до MESSENGER_BACKFILL_DAYS самых поздних пропущенных дней. За несколько
+    ночей витрина догоняет first_day; решение 3.1 (бэкфилл исключает historical) гарантирует, что
+    органика никогда не предшествует установленному началу — голову не нужно перепроверять вечно.
 
-    Сама сшивка/агрегация/запись — в _recompute_messenger_window (на окно).
+    Пояс салона здесь читается для «вчера» и порога созревания; сутки окна функция режет поясом
+    сама — при годном имени пояса они совпадают (ARCH-034 Д.6 п. 2).
+    Счёт и запись — функция базы на окно (_recompute_messenger_window).
     Изолирована try/except — сбой не роняет ночной расчёт прочих метрик.
     """
     ph = "agg_messenger"
@@ -2836,7 +2456,7 @@ def calc_agg_messenger(sb_client: SupabaseClient, company_id: int) -> None:
             info(ph, "событий Мессенджера нет — витрины пропущены")
             return
 
-        filled = _messenger_filled_days(sb_client, ph, company_id)
+        filled = _messenger_filled_days(sb_client, ph, company_id, tz)
         windows = _messenger_recompute_windows(first_day, yesterday, filled)
         if not windows:
             info(ph, f"завершённых дней ещё нет (first_day={first_day} > вчера={yesterday})")
@@ -2849,8 +2469,7 @@ def calc_agg_messenger(sb_client: SupabaseClient, company_id: int) -> None:
 
         tot_q = tot_r = tot_daily = tot_resp = 0
         for w_start, w_end in windows:
-            q, r, nd, nr = _recompute_messenger_window(
-                sb_client, ph, company_id, tz, w_start, w_end)
+            q, r, nd, nr = _recompute_messenger_window(sb_client, ph, company_id, w_start, w_end)
             tot_q += q; tot_r += r; tot_daily += nd; tot_resp += nr
 
         ok(ph, f"Мессенджер: daily={tot_daily} responder={tot_resp}  "
