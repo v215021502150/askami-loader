@@ -657,6 +657,69 @@ def catalog_salon_translations(d, langs):
         if text: out[iso] = text
     return out
 
+# Код языка для заголовка Accept-Language: «ru», «en», «pt-BR».
+_LANG_CODE_RE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+
+def salon_language(v):
+    """Основной язык салона (b_company.default_language) для запроса к Altegio либо None — язык не
+    называется, и Altegio сам решает, каким языком ответить (с 10.12.2026 — английским переводом)."""
+    code = str(v or "").strip()
+    return code if _LANG_CODE_RE.fullmatch(code) else None
+
+def _translations_map(data, langs, id_col):
+    """{номер элемента: {iso: текст}} — переводы салона из ответа Altegio. Номер — как у фаз 3 и 4:
+    id, а нет его — service_id либо category_id."""
+    out, alt = {}, id_col[len("altegio_"):]
+    for d in data:
+        eid = safe_int(d.get("id") or d.get(alt)) if isinstance(d, dict) else None
+        if eid and isinstance(d.get("translations"), list):
+            out[eid] = catalog_salon_translations(d, langs)
+    return out
+
+def catalog_keep_lost_translations(ph, api, sb, cpk, cfg, data, langs):
+    """Переводы салона для записи — {номер: {iso: текст}} — либо None: колонку в этом прогоне не писать.
+
+    Altegio временами присылает переводы пустыми, хотя у салона они есть: у всех элементов сразу или
+    у части (27.12.2026 у одного салона пропали 13 из 190, а соседнее чтение той же минуты их отдало).
+    Поэтому пропажу — у нас перевод был, пришла пустота — проверяет второе чтение того же списка:
+      · второе чтение перевод отдало — пишется он;
+      · пусто в обоих — перевод снят салоном, пишется {};
+      · ответ, где переводы пусты у ВСЕХ, снятием не считается, и сорванное второе чтение тоже:
+        остаётся прежнее (решения владельца 21 и 11 от 2026-12-27).
+    Края: салон, снявший переводы у всех элементов до одного, останется у нас с прежними; пропажа одного
+    языка из нескольких пропажей не считается — пишется пришедшее.
+    Наши переводы не прочитались — судить о пропаже нечем: None, прежнее остаётся."""
+    got = _translations_map(data, langs, cfg["id_col"])
+    ours = sb.select_translations(cfg["table"], cfg["id_col"], cpk)
+    if ours is None:
+        warn(ph, "наши переводы салона не прочитались — altegio_translations в этом прогоне "
+                 "не пишется, прежнее остаётся")
+        return None
+    lost = [i for i, tr in got.items() if not tr and ours.get(i)]
+    if not lost:
+        return got
+    path = cfg["endpoint"].format(cid=api.cid)
+    try:
+        code, body, ms = api.get(path, {"include": "translations"}, lang=api.salon_lang)
+    except Exception as e:  # второе чтение — перепроверка: её обрыв не роняет загрузку салона
+        code, body, ms = 0, {"error": f"{type(e).__name__}"}, 0
+    again_data = safe_data(body)
+    api_log(ph, path, code, len(again_data), ms, "повторное чтение переводов")
+    read_ok = code == 200 and isinstance(body, dict) and bool(body.get("success"))
+    again = _translations_map(again_data, langs, cfg["id_col"]) if read_ok else {}
+    first_trusted, again_trusted = any(got.values()), any(again.values())
+    returned = kept = removed = 0
+    for i in lost:
+        if again.get(i):
+            got[i] = again[i]; returned += 1
+        elif first_trusted and again_trusted and i in again:
+            removed += 1
+        else:
+            got[i] = ours[i]; kept += 1
+    note(ph, f"переводы салона пришли пустыми у {len(lost)} из {len(got)}, а у нас они были: повторное "
+             f"чтение вернуло {returned}, прежние оставлены у {kept}, сняты салоном {removed}")
+    return got
+
 def parse_date(v):
     if not v: return None
     s = str(v)
@@ -773,6 +836,10 @@ class Altegio:
         self._reread = reread
         self._refused_key = None  # пара ключей, которую Altegio отверг и на повторе
         self.auth_refused = 0    # отказов «нет доступа», не вылеченных перечитанным ключом
+        # Основной язык салона (phase1_company). Называется только там, откуда берутся названия услуг:
+        # списки с признаком salon_lang в ENTITY_FETCH и записи. На прочих запросах — нет намеренно:
+        # язык меняет и подписи самого Altegio (статью расхода, единицу товара, страну).
+        self.salon_lang = None
         self._last_req = 0.0
 
     def _set_tokens(self, p_token, u_token):
@@ -814,10 +881,11 @@ class Altegio:
                         f"ключом — HTTP {again[0]}")
         return again
 
-    def get(self, path, params=None):
-        answer = self._get(path, params)
+    def get(self, path, params=None, lang=None):
+        """lang — язык ответа (заголовок Accept-Language); не назван — запрос прежний."""
+        answer = self._get(path, params, lang)
         if answer[0] == 401:
-            return self._after_401(path, lambda: self._get(path, params), answer)
+            return self._after_401(path, lambda: self._get(path, params, lang), answer)
         return answer
 
     def post(self, path, json_body=None):
@@ -826,14 +894,15 @@ class Altegio:
             return self._after_401(path, lambda: self._post(path, json_body), answer)
         return answer
 
-    def _get(self, path, params=None):
+    def _get(self, path, params=None, lang=None):
         url = f"{BASE_URL}{path}"
+        extra = {"headers": {"Accept-Language": lang}} if lang else {}
         for attempt in range(1, RETRY_MAX + 2):
             elapsed = time.monotonic() - self._last_req
             if elapsed < API_PAUSE: time.sleep(API_PAUSE - elapsed)
             try:
                 t0 = time.monotonic()
-                r  = self.sess.get(url, params=params, timeout=TIMEOUT)
+                r  = self.sess.get(url, params=params, timeout=TIMEOUT, **extra)
                 ms = (time.monotonic()-t0)*1000; self._last_req = time.monotonic()
                 try:    body = r.json()
                 except: body = {"_raw": r.text[:500]}
@@ -898,6 +967,7 @@ class Altegio:
         return results
 
     def fetch_records_chunked(self, ph, path, date_from, date_to, extra_params=None):
+        # Записи несут названия услуг — читаются на основном языке салона (salon_lang).
         d_from = datetime.date.fromisoformat(date_from)
         d_to   = datetime.date.fromisoformat(date_to)
         results, seen_ids = [], set()
@@ -914,7 +984,7 @@ class Altegio:
                 params.update(extra_params)
             page = 1
             while page <= MAX_PAGES:
-                code, body, ms = self.get(path, {**params, "page": page})
+                code, body, ms = self.get(path, {**params, "page": page}, lang=self.salon_lang)
                 data = safe_data(body)
                 api_log(ph, path, code, len(data), ms, f"{cur}–{month_end} page={page}")
                 if code != 200 or not body.get("success"): break
@@ -955,6 +1025,7 @@ class Altegio:
         ph   = cfg["entity"]
         path = cfg["endpoint"].format(cid=self.cid)
         mode = cfg["fetch_mode"]
+        lang = self.salon_lang if cfg.get("salon_lang") else None
 
         # ключ id в СЫРЬЕ Altegio для дедупа страниц — из конфига (товары=good_id,
         # остальные=id), чтобы движок оставался конфиг-управляемым (новая сущность =
@@ -963,7 +1034,7 @@ class Altegio:
         raw_id_key = cfg.get("raw_id_key", "id")
 
         if mode == "full_get":
-            code, body, ms = self.get(path, extra_params)
+            code, body, ms = self.get(path, extra_params, lang=lang)
             data = safe_data(body)
             api_log(ph, path, code, len(data), ms, mode)
             # Жёсткий сбой выгрузки = ошибка прогона (поднимает _ERRORS, отражается в
@@ -997,7 +1068,7 @@ class Altegio:
         base = extra_params or {}
         while page <= MAX_PAGES:
             params = {**base, "page": page, "count": PAGE_SIZE}
-            code, body, ms = self.get(path, params)
+            code, body, ms = self.get(path, params, lang=lang)
             data = safe_data(body)
             api_log(ph, path, code, len(data), ms, f"{mode} page={page}")
             # Обрыв В СЕРЕДИНЕ пагинации = ошибка прогона: вернём частичные данные
@@ -1466,6 +1537,32 @@ class SB:
             warn("reconcile", f"select_active_ref_ids {table}.{id_col}: {e}")
         return ids
 
+    def select_translations(self, table, id_col, company_id):
+        """Непустые переводы салона у строк справочника: {номер Altegio: {iso: текст}}; None — чтение
+        сорвалось. Листание — как у select_active_ref_ids."""
+        out, offset, PAGE = {}, 0, 1000
+        try:
+            while True:
+                t0 = time.monotonic()
+                r = (self.client.table(table)
+                     .select(f"{id_col},altegio_translations")
+                     .eq("company_id", company_id)
+                     .order(id_col)
+                     .range(offset, offset + PAGE - 1)
+                     .execute())
+                rows = r.data or []
+                sb_log("translations", table, "SELECT", len(rows), (time.monotonic()-t0)*1000)
+                for row in rows:
+                    rid, tr = safe_int(row.get(id_col)), row.get("altegio_translations")
+                    if rid and isinstance(tr, dict) and tr:
+                        out[rid] = tr
+                if len(rows) < PAGE:
+                    return out
+                offset += PAGE
+        except Exception as e:
+            warn("translations", f"select_translations {table}: {e}")
+            return None
+
     def soft_delete_ref(self, ph, table, id_col, company_id, ids):
         """UPDATE {table} SET is_deleted=true WHERE company_id AND id_col IN (ids).
         Параметризованный аналог soft_delete_tx. Чанками по 500, DRY_RUN — только
@@ -1909,6 +2006,10 @@ def phase1_company(api, sb):
     STATS.add("company", fetched=1, upserted=n)
     rec = sb.select_one("b_company","altegio_company_id", row["altegio_company_id"])
     if rec:
+        api.salon_lang = salon_language(rec.get("default_language"))
+        if not api.salon_lang:
+            warn("company", "основной язык салона не прочитан — названия услуг читаются без языка, "
+                            "Altegio может прислать перевод вместо названия")
         cpk = rec["company_id"]; ok("company", f"company_id = {cpk}"); return cpk
     return 0 if DRY_RUN else None
 
@@ -1944,6 +2045,8 @@ def phase1b_clear(sb, cpk):
 # отдаёт meta {"page": 1, "total_count": 2458}, GET /goods отдаёт meta пустым массивом.
 # Поэтому у клиентов total_key=total_count (полнота доказывается сверкой с итогом),
 # у товаров total_key=None (доказывать нечем, полнота — по чистому выходу пагинации).
+# salon_lang=True — список читается на основном языке салона: с 10.12.2026 Altegio на запрос без
+# языка отдаёт вместо названия услуги и категории её английский перевод.
 # =============================================================================
 ENTITY_FETCH = {
     "clients": {
@@ -1958,11 +2061,11 @@ ENTITY_FETCH = {
         "entity": "categories", "table": "b_service_category",
         "endpoint": "/company/{cid}/service_categories",
         "id_col": "altegio_category_id", "conflict_key": "altegio_category_id,company_id",
-        "fetch_mode": "full_get", "total_key": "total_count"},
+        "fetch_mode": "full_get", "total_key": "total_count", "salon_lang": True},
     "services": {
         "entity": "services", "table": "b_service", "endpoint": "/company/{cid}/services",
         "id_col": "altegio_service_id", "conflict_key": "altegio_service_id,company_id",
-        "fetch_mode": "full_get", "total_key": "total_count"},
+        "fetch_mode": "full_get", "total_key": "total_count", "salon_lang": True},
     # ВНИМАНИЕ Block 4: complete считается по КОРНЕВЫМ категориям (meta.count корня),
     # а в b_product_category пишется всё дерево (корни + children, см. phase7a). Перед
     # включением сверки-по-отсутствию для этой сущности подтвердить, что один GET
@@ -2139,6 +2242,8 @@ def phase3_categories(api, sb, cpk):
     rows, skipped, seen_ids = [], 0, set()
     # FR-3, FR-4: переводы — всё или ничего на прогон; None — колонки в строках нет.
     tr_langs = catalog_translations_langs("categories", "категории", "категорий", data, api)
+    translations = (None if tr_langs is None else
+                    catalog_keep_lost_translations("categories", api, sb, cpk, ENTITY_FETCH["service_categories"], data, tr_langs))
     for d in data:
         cid_val = safe_int(d.get("id") or d.get("category_id"))
         title   = catalog_str(d.get("title") or d.get("name"),255)
@@ -2161,8 +2266,8 @@ def phase3_categories(api, sb, cpk):
                # true уже ПОСЛЕ записи — порядок «записать → сверка» прежний.
                "is_deleted":False}
         # ARCH-090 FR-3, FR-4: переводы салона входят в строку у всех строк прогона или ни у одной.
-        if tr_langs is not None:
-            row["altegio_translations"] = catalog_salon_translations(d, tr_langs)
+        if translations is not None:
+            row["altegio_translations"] = translations.get(cid_val, {})
         rows.append(row)
     n = sb.upsert_batch("categories","b_service_category",rows,on_conflict="altegio_category_id,company_id")
     STATS.add("categories",fetched=len(data),upserted=n,skipped=skipped)
@@ -2323,6 +2428,8 @@ def phase4_services(api, sb, cpk):
     rows, skipped, seen_ids = [], 0, set()
     # FR-3, FR-4: переводы — всё или ничего на прогон; None — колонки в строках нет.
     tr_langs = catalog_translations_langs("services", "услуги", "услуг", data, api)
+    translations = (None if tr_langs is None else
+                    catalog_keep_lost_translations("services", api, sb, cpk, ENTITY_FETCH["services"], data, tr_langs))
     # Карта altegio_category_id -> наш PK category_id (по образцу phase7_products).
     # b_service.category_id хранит НАШ PK b_service_category.category_id, а не сырой
     # altegio-id. phase3_categories наполняет b_service_category до этой фазы, поэтому
@@ -2365,8 +2472,8 @@ def phase4_services(api, sb, cpk):
                "raw_data":d}
         # ARCH-090 FR-3, FR-4: переводы салона входят в строку у всех строк прогона или ни у одной
         # (пачка записи заполнила бы недостающий столбец пустым и стёрла бы прежнее).
-        if tr_langs is not None:
-            row["altegio_translations"] = catalog_salon_translations(d, tr_langs)
+        if translations is not None:
+            row["altegio_translations"] = translations.get(sid, {})
         rows.append(row)
     n = sb.upsert_batch("services","b_service",rows,on_conflict="altegio_service_id,company_id")
     STATS.add("services",fetched=len(data),upserted=n,skipped=skipped)
