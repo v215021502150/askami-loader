@@ -316,29 +316,6 @@ _PROGRESS_THROTTLE = 2.0
 _GROUP_UPSERTED: int = 0
 
 # =============================================================================
-# LANGUAGE / TIMEZONE helpers  (ARCH-023 FR-13, FR-14)
-# =============================================================================
-
-POST_SOVIET_COUNTRIES = frozenset({
-    "Russia", "Belarus", "Kazakhstan", "Kyrgyzstan", "Tajikistan",
-    "Uzbekistan", "Armenia", "Georgia", "Ukraine", "Moldova",
-})
-
-# Те же страны кодом (серия data_altegio, блок 4, карточка 32V): страна приходит названием либо кодом,
-# как и в TS-близнеце `pickLanguage` (`shared/types/tenant-init.ts`, через общее чтение страны).
-POST_SOVIET_COUNTRY_CODES = frozenset({"RU", "BY", "KZ", "KG", "TJ", "UZ", "AM", "GE", "UA", "MD"})
-
-def pick_language(country: Optional[str]) -> Optional[str]:
-    """Выбор языка по стране Altegio (raw_data.country) — названием или кодом, без учёта регистра.
-    Постсоветские → 'ru', остальные → 'en', нет данных → None."""
-    if not country or not country.strip():
-        return None
-    c = country.strip()
-    if c.upper() in POST_SOVIET_COUNTRY_CODES:
-        return "ru"
-    return "ru" if c.lower() in {n.lower() for n in POST_SOVIET_COUNTRIES} else "en"
-
-# =============================================================================
 # CURRENCY helpers  (серия data_altegio, блок 4; карточка N49)
 # =============================================================================
 # Altegio о салоне шлёт только знак валюты (`currency_short_title`, «€»), кода не шлёт (проба
@@ -533,7 +510,7 @@ def safe_str(v, maxlen=255):
     s = str(v).strip(); return s[:maxlen] if s else None
 
 # Ответ владельца `31` от 2026-11-30: названия каталога приходят из Altegio с кодами HTML
-# («&amp;», у салона KALILASKA и двойное «&amp;amp;») и клиенту ушли бы так. Раскодируются
+# («&amp;», у одного из салонов и двойное «&amp;amp;») и клиенту ушли бы так. Раскодируются
 # ТОЛЬКО названия каталога — услуга, категория, должность, имя и специализация мастера — и ТОЛЬКО
 # закрытый набор кодов ниже, до трёх проходов (двойной код снимается целиком). Набор намеренно не
 # весь HTML: близнец в приёме уведомлений (`pyCatalogStr`, server/services/webhook-inbound-client-handler.ts)
@@ -680,6 +657,69 @@ def catalog_salon_translations(d, langs):
         if text: out[iso] = text
     return out
 
+# Код языка для заголовка Accept-Language: «ru», «en», «pt-BR».
+_LANG_CODE_RE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+
+def salon_language(v):
+    """Основной язык салона (b_company.default_language) для запроса к Altegio либо None — язык не
+    называется, и Altegio сам решает, каким языком ответить (с 10.12.2026 — английским переводом)."""
+    code = str(v or "").strip()
+    return code if _LANG_CODE_RE.fullmatch(code) else None
+
+def _translations_map(data, langs, id_col):
+    """{номер элемента: {iso: текст}} — переводы салона из ответа Altegio. Номер — как у фаз 3 и 4:
+    id, а нет его — service_id либо category_id."""
+    out, alt = {}, id_col[len("altegio_"):]
+    for d in data:
+        eid = safe_int(d.get("id") or d.get(alt)) if isinstance(d, dict) else None
+        if eid and isinstance(d.get("translations"), list):
+            out[eid] = catalog_salon_translations(d, langs)
+    return out
+
+def catalog_keep_lost_translations(ph, api, sb, cpk, cfg, data, langs):
+    """Переводы салона для записи — {номер: {iso: текст}} — либо None: колонку в этом прогоне не писать.
+
+    Altegio временами присылает переводы пустыми, хотя у салона они есть: у всех элементов сразу или
+    у части (27.12.2026 у одного салона пропали 13 из 190, а соседнее чтение той же минуты их отдало).
+    Поэтому пропажу — у нас перевод был, пришла пустота — проверяет второе чтение того же списка:
+      · второе чтение перевод отдало — пишется он;
+      · пусто в обоих — перевод снят салоном, пишется {};
+      · ответ, где переводы пусты у ВСЕХ, снятием не считается, и сорванное второе чтение тоже:
+        остаётся прежнее (решения владельца 21 и 11 от 2026-12-27).
+    Края: салон, снявший переводы у всех элементов до одного, останется у нас с прежними; пропажа одного
+    языка из нескольких пропажей не считается — пишется пришедшее.
+    Наши переводы не прочитались — судить о пропаже нечем: None, прежнее остаётся."""
+    got = _translations_map(data, langs, cfg["id_col"])
+    ours = sb.select_translations(cfg["table"], cfg["id_col"], cpk)
+    if ours is None:
+        warn(ph, "наши переводы салона не прочитались — altegio_translations в этом прогоне "
+                 "не пишется, прежнее остаётся")
+        return None
+    lost = [i for i, tr in got.items() if not tr and ours.get(i)]
+    if not lost:
+        return got
+    path = cfg["endpoint"].format(cid=api.cid)
+    try:
+        code, body, ms = api.get(path, {"include": "translations"}, lang=api.salon_lang)
+    except Exception as e:  # второе чтение — перепроверка: её обрыв не роняет загрузку салона
+        code, body, ms = 0, {"error": f"{type(e).__name__}"}, 0
+    again_data = safe_data(body)
+    api_log(ph, path, code, len(again_data), ms, "повторное чтение переводов")
+    read_ok = code == 200 and isinstance(body, dict) and bool(body.get("success"))
+    again = _translations_map(again_data, langs, cfg["id_col"]) if read_ok else {}
+    first_trusted, again_trusted = any(got.values()), any(again.values())
+    returned = kept = removed = 0
+    for i in lost:
+        if again.get(i):
+            got[i] = again[i]; returned += 1
+        elif first_trusted and again_trusted and i in again:
+            removed += 1
+        else:
+            got[i] = ours[i]; kept += 1
+    note(ph, f"переводы салона пришли пустыми у {len(lost)} из {len(got)}, а у нас они были: повторное "
+             f"чтение вернуло {returned}, прежние оставлены у {kept}, сняты салоном {removed}")
+    return got
+
 def parse_date(v):
     if not v: return None
     s = str(v)
@@ -776,23 +816,93 @@ def should_skip(last_change):
 # =============================================================================
 
 class Altegio:
-    def __init__(self, cid: str, p_token: str, u_token: str):
+    """Обращения к Altegio от имени одного салона.
+
+    Ключ салона витрины — часовой ключ приложения (серия altegio_oauth): сервер меняет его
+    в строке салона раз в час, а прогон на большом салоне идёт дольше часа. Поэтому на отказ
+    «нет доступа» (HTTP 401) класс один раз перечитывает ключ салона из базы (`reread` —
+    функция без аргументов, отдаёт пару (ключ партнёра, ключ пользователя) или None) и
+    повторяет то же обращение с перечитанным ключом. Повтор один на обращение: второй 401 —
+    ошибка салона в итоге прогона (`err`), а не молчаливо недополученные данные; ключ, отвергнутый
+    и на повторе, запоминается, и пока в базе он же, следующие 401 салона идут без повтора. Отказ
+    «нет права» (403) ключом не лечится и повтора не будит. Ключ получает только сервер;
+    загрузчик его читает и в Altegio за ним не ходит."""
+
+    def __init__(self, cid: str, p_token: str, u_token: str, reread=None):
         self.cid = cid
         self.sess = requests.Session()
-        self.sess.headers.update({
-            "Authorization": f"Bearer {p_token}, User {u_token}",
-            "Accept":        "application/vnd.api.v2+json",
-        })
+        self.sess.headers.update({"Accept": "application/vnd.api.v2+json"})
+        self._set_tokens(p_token, u_token)
+        self._reread = reread
+        self._refused_key = None  # пара ключей, которую Altegio отверг и на повторе
+        self.auth_refused = 0    # отказов «нет доступа», не вылеченных перечитанным ключом
+        # Основной язык салона (phase1_company). Называется только там, откуда берутся названия услуг:
+        # списки с признаком salon_lang в ENTITY_FETCH и записи. На прочих запросах — нет намеренно:
+        # язык меняет и подписи самого Altegio (статью расхода, единицу товара, страну).
+        self.salon_lang = None
         self._last_req = 0.0
 
-    def get(self, path, params=None):
+    def _set_tokens(self, p_token, u_token):
+        self._tokens = (p_token, u_token)
+        self.sess.headers.update({"Authorization": f"Bearer {p_token}, User {u_token}"})
+
+    def _after_401(self, path, send, answer):
+        """Один повтор обращения после 401 с ключом, перечитанным из базы. Значения ключа
+        в журнал не пишутся — только «новый» или «тот же»."""
+        tokens = None
+        if self._reread is not None:
+            try:
+                tokens = self._reread()
+            except Exception as e:
+                warn("api", f"перечитать ключ салона после 401 не удалось: {e}")
+        if not tokens or not tokens[0] or not tokens[1]:
+            self.auth_refused += 1
+            err("api", f"HTTP 401 на {path}: Altegio отказал «нет доступа», ключ салона "
+                       f"не перечитался — ответ этого обращения не получен")
+            return answer
+        changed = tokens != self._tokens
+        self._set_tokens(*tokens)
+        if tokens == self._refused_key:
+            # Этот ключ Altegio уже отверг и на повторе: второй повтор с ним — лишний запрос
+            # на каждое обращение салона до конца его загрузки. Сменится ключ в базе — повтор вернётся.
+            self.auth_refused += 1
+            err("api", f"HTTP 401 на {path}: ключ салона в базе тот же, что Altegio уже отверг "
+                       f"на повторе, — без повтора, ответ этого обращения не получен")
+            return answer
+        again = send()
+        which = "новым" if changed else "тем же"
+        if again[0] == 401:
+            self._refused_key = tokens
+            self.auth_refused += 1
+            err("api", f"HTTP 401 на {path}: Altegio отказал «нет доступа» и после повтора "
+                       f"с {which} ключом из базы — ответ этого обращения не получен")
+        else:
+            info("api", f"HTTP 401 на {path}: ключ салона перечитан, повтор с {which} "
+                        f"ключом — HTTP {again[0]}")
+        return again
+
+    def get(self, path, params=None, lang=None):
+        """lang — язык ответа (заголовок Accept-Language); не назван — запрос прежний."""
+        answer = self._get(path, params, lang)
+        if answer[0] == 401:
+            return self._after_401(path, lambda: self._get(path, params, lang), answer)
+        return answer
+
+    def post(self, path, json_body=None):
+        answer = self._post(path, json_body)
+        if answer[0] == 401:
+            return self._after_401(path, lambda: self._post(path, json_body), answer)
+        return answer
+
+    def _get(self, path, params=None, lang=None):
         url = f"{BASE_URL}{path}"
+        extra = {"headers": {"Accept-Language": lang}} if lang else {}
         for attempt in range(1, RETRY_MAX + 2):
             elapsed = time.monotonic() - self._last_req
             if elapsed < API_PAUSE: time.sleep(API_PAUSE - elapsed)
             try:
                 t0 = time.monotonic()
-                r  = self.sess.get(url, params=params, timeout=TIMEOUT)
+                r  = self.sess.get(url, params=params, timeout=TIMEOUT, **extra)
                 ms = (time.monotonic()-t0)*1000; self._last_req = time.monotonic()
                 try:    body = r.json()
                 except: body = {"_raw": r.text[:500]}
@@ -813,7 +923,7 @@ class Altegio:
                 time.sleep(5)
         return 0, {"error":"Max retries"}, 0
 
-    def post(self, path, json_body=None):
+    def _post(self, path, json_body=None):
         url = f"{BASE_URL}{path}"
         for attempt in range(1, RETRY_MAX + 2):
             elapsed = time.monotonic() - self._last_req
@@ -857,6 +967,7 @@ class Altegio:
         return results
 
     def fetch_records_chunked(self, ph, path, date_from, date_to, extra_params=None):
+        # Записи несут названия услуг — читаются на основном языке салона (salon_lang).
         d_from = datetime.date.fromisoformat(date_from)
         d_to   = datetime.date.fromisoformat(date_to)
         results, seen_ids = [], set()
@@ -873,7 +984,7 @@ class Altegio:
                 params.update(extra_params)
             page = 1
             while page <= MAX_PAGES:
-                code, body, ms = self.get(path, {**params, "page": page})
+                code, body, ms = self.get(path, {**params, "page": page}, lang=self.salon_lang)
                 data = safe_data(body)
                 api_log(ph, path, code, len(data), ms, f"{cur}–{month_end} page={page}")
                 if code != 200 or not body.get("success"): break
@@ -914,6 +1025,7 @@ class Altegio:
         ph   = cfg["entity"]
         path = cfg["endpoint"].format(cid=self.cid)
         mode = cfg["fetch_mode"]
+        lang = self.salon_lang if cfg.get("salon_lang") else None
 
         # ключ id в СЫРЬЕ Altegio для дедупа страниц — из конфига (товары=good_id,
         # остальные=id), чтобы движок оставался конфиг-управляемым (новая сущность =
@@ -922,7 +1034,7 @@ class Altegio:
         raw_id_key = cfg.get("raw_id_key", "id")
 
         if mode == "full_get":
-            code, body, ms = self.get(path, extra_params)
+            code, body, ms = self.get(path, extra_params, lang=lang)
             data = safe_data(body)
             api_log(ph, path, code, len(data), ms, mode)
             # Жёсткий сбой выгрузки = ошибка прогона (поднимает _ERRORS, отражается в
@@ -956,7 +1068,7 @@ class Altegio:
         base = extra_params or {}
         while page <= MAX_PAGES:
             params = {**base, "page": page, "count": PAGE_SIZE}
-            code, body, ms = self.get(path, params)
+            code, body, ms = self.get(path, params, lang=lang)
             data = safe_data(body)
             api_log(ph, path, code, len(data), ms, f"{mode} page={page}")
             # Обрыв В СЕРЕДИНЕ пагинации = ошибка прогона: вернём частичные данные
@@ -1425,6 +1537,32 @@ class SB:
             warn("reconcile", f"select_active_ref_ids {table}.{id_col}: {e}")
         return ids
 
+    def select_translations(self, table, id_col, company_id):
+        """Непустые переводы салона у строк справочника: {номер Altegio: {iso: текст}}; None — чтение
+        сорвалось. Листание — как у select_active_ref_ids."""
+        out, offset, PAGE = {}, 0, 1000
+        try:
+            while True:
+                t0 = time.monotonic()
+                r = (self.client.table(table)
+                     .select(f"{id_col},altegio_translations")
+                     .eq("company_id", company_id)
+                     .order(id_col)
+                     .range(offset, offset + PAGE - 1)
+                     .execute())
+                rows = r.data or []
+                sb_log("translations", table, "SELECT", len(rows), (time.monotonic()-t0)*1000)
+                for row in rows:
+                    rid, tr = safe_int(row.get(id_col)), row.get("altegio_translations")
+                    if rid and isinstance(tr, dict) and tr:
+                        out[rid] = tr
+                if len(rows) < PAGE:
+                    return out
+                offset += PAGE
+        except Exception as e:
+            warn("translations", f"select_translations {table}: {e}")
+            return None
+
     def soft_delete_ref(self, ph, table, id_col, company_id, ids):
         """UPDATE {table} SET is_deleted=true WHERE company_id AND id_col IN (ids).
         Параметризованный аналог soft_delete_tx. Чанками по 500, DRY_RUN — только
@@ -1793,7 +1931,6 @@ def phase1_company(api, sb):
     # ARCH-023 FR-13/FR-14: timezone_name и country из raw_data
     raw_tz = _validate_timezone(safe_str(d.get("timezone_name"), 64))
     raw_country = safe_str(d.get("country"), 100)
-    lang = pick_language(raw_country)
     if d and not raw_tz and d.get("timezone_name"):
         warn("company", f"invalid timezone_name for company: '{d.get('timezone_name')}'")
     # raw_data_sunset B4: профиль салона из Altegio в колонки (решение 1.2).
@@ -1818,25 +1955,31 @@ def phase1_company(api, sb):
         "site":           safe_str(d.get("site"), 1000),
         "is_active": True, "synced_at": now_iso(), "raw_data": d,
     }
+    # Страна (разовая задача вне серии, ответ владельца 31 от 2026-12-16 на находку 1 исследования
+    # «Языки двумя корзинами»): пишется, только если Altegio её прислал. Пустой или пробельный ответ
+    # заполненную страну не затирает — поле убирается из записи, и запись поверх его не трогает;
+    # другая непустая страна ложится, как прежде. Прочтённость прежней строки тут не нужна: решает
+    # один ответ Altegio.
+    if raw_country is None:
+        row.pop("country", None)
+    # Язык салона загрузка не пишет никогда (ARCH-102 FR-37): его ставит заведение салона
+    # (`pickLanguage`, `shared/types/tenant-init.ts`), дальше — сам салон. Строку, которую завела бы сама
+    # загрузка (ручной запуск по салону без записи у нас), база ставит на своё умолчание `ru`.
     # Защита пользовательских полей от перезаписи ETL'ом:
-    # default_language и timezone — пользовательские настройки SalonBI
-    # (владелец выбирает в онбординге / настройках), а не данные Altegio.
-    # Пишем их только при ПЕРВОМ запуске (когда в БД сейчас NULL).
-    # Если значение уже задано — оставляем как есть, даже если pick_language(country)
-    # или _validate_timezone(altegio_tz) рассчитали другое.
+    # timezone — пользовательская настройка SalonBI (владелец выбирает в онбординге /
+    # настройках), а не данные Altegio. Пишем его только при ПЕРВОМ запуске (когда в БД
+    # сейчас NULL). Если значение уже задано — оставляем как есть, даже если
+    # _validate_timezone(altegio_tz) рассчитал другое.
     # Долгосрочное решение — вынос в satellite b_company_settings
     # (parked_company_user_fields_satellite). См. также серию
     # prod_default_language_reverts_to_en (12.05.2026, авария на боевой, затронут один из наших салонов).
-    # Прежняя строка не прочиталась — что в ней поставлено, неизвестно: язык, пояс и валюту этим проходом не пишем
+    # Прежняя строка не прочиталась — что в ней поставлено, неизвестно: пояс и валюту этим проходом не пишем
     # вовсе (решение владельца 11 от 2026-12-13, вопрос о сбое чтения). Не пишем и ответ Altegio: по прошлому знаку
     # из него следующий проход отличает поставленное рукой, и новый знак при старом поле сбил бы это сравнение.
     existing, read_ok = sb.select_one("b_company", "altegio_company_id", safe_int(d.get("id")), with_status=True)
-    existing_lang = existing.get("default_language") if existing else None
     existing_tz = existing.get("timezone") if existing else None
     if read_ok and existing_tz is None and raw_tz is not None:
         row["timezone"] = raw_tz
-    if read_ok and existing_lang is None and lang is not None:
-        row["default_language"] = lang
     # Валюта (серия data_altegio, блок 4; ответ владельца 11 открытия серии; серия salon_currency, блок 1.1):
     # правка рукой не затирается без нового поля. Рукой правлено только то поле, что разошлось с тем, что
     # выгрузка записала бы по ПРОШЛОМУ знаку Altegio, — и только если первая загрузка из Altegio уже была: признак — ключ `id` в сохранённом ответе о салоне. У салона, заведённого с сайта
@@ -1847,7 +1990,7 @@ def phase1_company(api, sb):
     if not read_ok:
         row.pop("currency", None)
         row.pop("raw_data", None)
-        warn("company", "прежняя строка салона не прочиталась — язык, пояс, валюта и ответ Altegio не пишутся")
+        warn("company", "прежняя строка салона не прочиталась — пояс, валюта и ответ Altegio не пишутся")
     existing_currency = (existing.get("currency") or "").strip() if existing is not None else ""
     if existing_currency:
         prev_raw = existing.get("raw_data") if isinstance(existing.get("raw_data"), dict) else {}
@@ -1863,6 +2006,10 @@ def phase1_company(api, sb):
     STATS.add("company", fetched=1, upserted=n)
     rec = sb.select_one("b_company","altegio_company_id", row["altegio_company_id"])
     if rec:
+        api.salon_lang = salon_language(rec.get("default_language"))
+        if not api.salon_lang:
+            warn("company", "основной язык салона не прочитан — названия услуг читаются без языка, "
+                            "Altegio может прислать перевод вместо названия")
         cpk = rec["company_id"]; ok("company", f"company_id = {cpk}"); return cpk
     return 0 if DRY_RUN else None
 
@@ -1898,6 +2045,8 @@ def phase1b_clear(sb, cpk):
 # отдаёт meta {"page": 1, "total_count": 2458}, GET /goods отдаёт meta пустым массивом.
 # Поэтому у клиентов total_key=total_count (полнота доказывается сверкой с итогом),
 # у товаров total_key=None (доказывать нечем, полнота — по чистому выходу пагинации).
+# salon_lang=True — список читается на основном языке салона: с 10.12.2026 Altegio на запрос без
+# языка отдаёт вместо названия услуги и категории её английский перевод.
 # =============================================================================
 ENTITY_FETCH = {
     "clients": {
@@ -1912,11 +2061,11 @@ ENTITY_FETCH = {
         "entity": "categories", "table": "b_service_category",
         "endpoint": "/company/{cid}/service_categories",
         "id_col": "altegio_category_id", "conflict_key": "altegio_category_id,company_id",
-        "fetch_mode": "full_get", "total_key": "total_count"},
+        "fetch_mode": "full_get", "total_key": "total_count", "salon_lang": True},
     "services": {
         "entity": "services", "table": "b_service", "endpoint": "/company/{cid}/services",
         "id_col": "altegio_service_id", "conflict_key": "altegio_service_id,company_id",
-        "fetch_mode": "full_get", "total_key": "total_count"},
+        "fetch_mode": "full_get", "total_key": "total_count", "salon_lang": True},
     # ВНИМАНИЕ Block 4: complete считается по КОРНЕВЫМ категориям (meta.count корня),
     # а в b_product_category пишется всё дерево (корни + children, см. phase7a). Перед
     # включением сверки-по-отсутствию для этой сущности подтвердить, что один GET
@@ -2093,6 +2242,8 @@ def phase3_categories(api, sb, cpk):
     rows, skipped, seen_ids = [], 0, set()
     # FR-3, FR-4: переводы — всё или ничего на прогон; None — колонки в строках нет.
     tr_langs = catalog_translations_langs("categories", "категории", "категорий", data, api)
+    translations = (None if tr_langs is None else
+                    catalog_keep_lost_translations("categories", api, sb, cpk, ENTITY_FETCH["service_categories"], data, tr_langs))
     for d in data:
         cid_val = safe_int(d.get("id") or d.get("category_id"))
         title   = catalog_str(d.get("title") or d.get("name"),255)
@@ -2115,8 +2266,8 @@ def phase3_categories(api, sb, cpk):
                # true уже ПОСЛЕ записи — порядок «записать → сверка» прежний.
                "is_deleted":False}
         # ARCH-090 FR-3, FR-4: переводы салона входят в строку у всех строк прогона или ни у одной.
-        if tr_langs is not None:
-            row["altegio_translations"] = catalog_salon_translations(d, tr_langs)
+        if translations is not None:
+            row["altegio_translations"] = translations.get(cid_val, {})
         rows.append(row)
     n = sb.upsert_batch("categories","b_service_category",rows,on_conflict="altegio_category_id,company_id")
     STATS.add("categories",fetched=len(data),upserted=n,skipped=skipped)
@@ -2277,6 +2428,8 @@ def phase4_services(api, sb, cpk):
     rows, skipped, seen_ids = [], 0, set()
     # FR-3, FR-4: переводы — всё или ничего на прогон; None — колонки в строках нет.
     tr_langs = catalog_translations_langs("services", "услуги", "услуг", data, api)
+    translations = (None if tr_langs is None else
+                    catalog_keep_lost_translations("services", api, sb, cpk, ENTITY_FETCH["services"], data, tr_langs))
     # Карта altegio_category_id -> наш PK category_id (по образцу phase7_products).
     # b_service.category_id хранит НАШ PK b_service_category.category_id, а не сырой
     # altegio-id. phase3_categories наполняет b_service_category до этой фазы, поэтому
@@ -2319,8 +2472,8 @@ def phase4_services(api, sb, cpk):
                "raw_data":d}
         # ARCH-090 FR-3, FR-4: переводы салона входят в строку у всех строк прогона или ни у одной
         # (пачка записи заполнила бы недостающий столбец пустым и стёрла бы прежнее).
-        if tr_langs is not None:
-            row["altegio_translations"] = catalog_salon_translations(d, tr_langs)
+        if translations is not None:
+            row["altegio_translations"] = translations.get(sid, {})
         rows.append(row)
     n = sb.upsert_batch("services","b_service",rows,on_conflict="altegio_service_id,company_id")
     STATS.add("services",fetched=len(data),upserted=n,skipped=skipped)
@@ -5684,10 +5837,35 @@ def _resolve_companies(sb):
         return []
 
 
-def _write_skipped_log(sb, company_id, reason):
-    """Запись статуса 'skipped' в b_sync_log (нет токенов / явно исключена)."""
+def _read_salon_tokens(sb, company_id):
+    """Свежая пара ключей салона из его строки: (ключ партнёра, ключ пользователя).
+
+    Ключ салона витрины часовой, сервер меняет его в строке раз в час (серия altegio_oauth),
+    а список салонов прогон читает один раз в начале: к салону, до которого очередь дошла
+    через час, ключ из начала прогона приходит уже мёртвым. Поэтому ключ перечитывается
+    перед каждым салоном и ещё раз — после отказа «нет доступа» (класс Altegio).
+    Возвращает None, если строку прочитать не удалось: решение, что делать без свежего
+    ключа, принимает вызывающий."""
+    try:
+        rows = (sb.client.table("b_company")
+                .select("altegio_partner_token,altegio_user_token")
+                .eq("company_id", company_id)
+                .limit(1).execute().data or [])
+    except Exception:
+        return None
+    if not rows:
+        return None
+    row = rows[0]
+    return ((row.get("altegio_partner_token") or P_TOKEN or "").strip(),
+            (row.get("altegio_user_token") or "").strip())
+
+
+def _write_skipped_log(sb, company_id, reason, status="skipped"):
+    """Запись салона, до загрузки которого дело не дошло, в b_sync_log: 'skipped' (нет токенов /
+    явно исключена) либо 'failed' — отказ «нет доступа» в предпроверке и после перечитанного
+    ключа: по 'failed' горит сигнал суперадмину «обмен падал сегодня»."""
     if DRY_RUN:
-        dry_log("synclog", f"SKIP company_id={company_id} reason={reason}")
+        dry_log("synclog", f"SKIP company_id={company_id} status={status} reason={reason}")
         return
     try:
         sync_type = "fast" if SYNC_MODE == "fast" else "sync"
@@ -5696,15 +5874,15 @@ def _write_skipped_log(sb, company_id, reason):
             "sync_type":    sync_type,
             "started_at":   now_iso(),
             "finished_at":  now_iso(),
-            "status":       "skipped",
+            "status":       status,
             "triggered_by": "github_actions" if GH_RUN_ID else "manual",
             "run_id":       GH_RUN_ID or None,
             "dry_run":      DRY_RUN,
             "error_details": reason,
         })
-        info("synclog", f"b_sync_log skipped company_id={company_id}: {reason}")
+        info("synclog", f"b_sync_log {status} company_id={company_id}: {reason}")
     except Exception as e:
-        warn("synclog", f"Не удалось записать skipped log: {e}")
+        warn("synclog", f"Не удалось записать {status} log: {e}")
 
 
 @etl_debug_log.guarded
@@ -5805,8 +5983,15 @@ def main():
         company_id    = company["company_id"]
         altegio_id    = str(company["altegio_company_id"])
         company_title = company.get("title", "?")
-        p_token       = (company.get("altegio_partner_token") or P_TOKEN or "").strip()
-        u_token       = (company.get("altegio_user_token")    or "").strip()
+        # Ключ — свежий, из строки салона прямо сейчас, а не из списка начала прогона: часовой
+        # ключ витрины к этому салону мог смениться (_read_salon_tokens). Не прочиталось —
+        # ключ из начала прогона, с предупреждением ниже, после сброса счётчиков салона.
+        fresh_tokens  = _read_salon_tokens(sb, company_id)
+        if fresh_tokens is not None:
+            p_token, u_token = fresh_tokens
+        else:
+            p_token   = (company.get("altegio_partner_token") or P_TOKEN or "").strip()
+            u_token   = (company.get("altegio_user_token")    or "").strip()
         etl_debug_log.set_company(company_id)    # номер салона в каждой строке отладочного журнала
 
         print(f"\n{'╔'+'═'*(W-2)+'╗'}")
@@ -5814,38 +5999,62 @@ def main():
         print(f"{'╚'+'═'*(W-2)+'╝'}")
 
         if not p_token or not u_token:
+            # Ключ был в начале прогона и стёрт к очереди салона — салон снял приложение посреди
+            # прогона: штатный исход, как отсев снявших приложение в начале (карточка NE4), а не
+            # ошибка настройки.
+            token_gone = (fresh_tokens is not None and p_token and not u_token
+                          and (company.get("altegio_user_token") or "").strip())
             missing = []
             if not p_token: missing.append("altegio_partner_token")
             if not u_token: missing.append("altegio_user_token")
-            reason = f"Не заданы в b_company: {', '.join(missing)}"
+            if token_gone:
+                reason = "Ключ пользователя стёрт во время прогона — приложение снято в Altegio"
+            else:
+                reason = f"Не заданы в b_company: {', '.join(missing)}"
             warn("main", f"Компания '{company_title}' (id={company_id}): {reason} — пропускаем")
             _write_skipped_log(sb, company_id, reason)
             _COMPANY_RESULTS.append({
                 "company_id": company_id, "title": company_title,
                 "altegio_id": altegio_id,
                 "status": "skipped", "reason": reason,
-                "stats": {}, "errors": 1, "warnings": 0,
+                "stats": {}, "errors": 0 if token_gone else 1,
+                "warnings": 1 if token_gone else 0,
             })
             continue
 
         _reset_state()
         _warn_bad_env()
+        if fresh_tokens is None:
+            warn("main", "ключ салона перед салоном не перечитался из базы — взят ключ "
+                         "из начала прогона")
         DATE_FROM = date_from_env
         DATE_TO   = date_to_env
         sync_id   = None
 
         try:
-            api = Altegio(altegio_id, p_token, u_token)
+            api = Altegio(altegio_id, p_token, u_token,
+                          reread=lambda cid=company_id: _read_salon_tokens(sb, cid))
             if not phase0_preflight(api, sb):
-                reason = (f"Preflight не пройден для altegio_id={altegio_id} — "
-                          f"API недоступен или компания не существует в Altegio")
-                warn("main", reason)
-                _write_skipped_log(sb, company_id, reason)
+                # Отказ «нет доступа» и после перечитанного ключа — ключ салона мёртв (у салона
+                # витрины — не сменился часовой ключ): это ошибка прогона, а не тихий пропуск,
+                # иначе все салоны витрины выпали бы из ночи при зелёном итоге.
+                refused = getattr(api, "auth_refused", 0) > 0
+                if refused:
+                    reason = (f"Preflight не пройден для altegio_id={altegio_id} — "
+                              f"Altegio отказал «нет доступа» (401) и после перечитанного ключа")
+                    total_errors += 1
+                else:
+                    reason = (f"Preflight не пройден для altegio_id={altegio_id} — "
+                              f"API недоступен или компания не существует в Altegio")
+                    warn("main", reason)
+                _write_skipped_log(sb, company_id, reason,
+                                   status="failed" if refused else "skipped")
                 _COMPANY_RESULTS.append({
                     "company_id": company_id, "title": company_title,
                     "altegio_id": altegio_id,
-                    "status": "skipped", "reason": reason,
-                    "stats": {}, "errors": 0, "warnings": 1,
+                    "status": "error" if refused else "skipped", "reason": reason,
+                    "stats": {}, "errors": 1 if refused else 0,
+                    "warnings": 0 if refused else 1,
                 })
                 _save_log(company_id)
                 continue
