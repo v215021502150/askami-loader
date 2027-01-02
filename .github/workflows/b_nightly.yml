@@ -53,7 +53,7 @@ on:
         description: "YYYY-MM-DD — конец периода (пусто = сегодня)"
         required: false
       clear_tables:
-        description: "⚠️ Очистить таблицы перед синхронизацией"
+        description: "Отключено: из GitHub стирать данные салона нельзя, прогон с true остановится"
         required: false
         default: "false"
         type: choice

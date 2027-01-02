@@ -36,7 +36,7 @@ on:
         required: false
         default: "500"
       clear_tables:
-        description: "🗑️ ОЧИСТИТЬ все таблицы перед загрузкой (полная перезапись)"
+        description: "Отключено: из GitHub стирать данные салона нельзя, прогон с true остановится"
         required: false
         default: "false"
         type: choice

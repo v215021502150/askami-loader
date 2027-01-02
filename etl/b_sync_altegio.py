@@ -38,6 +38,7 @@ v5.0:
   SYNC_INCREMENTAL        1 = пропускать неизменённые записи (default: 1)
   SYNC_DAYS_AHEAD         дней вперёд для будущих записей (default: 60)
   SYNC_CLEAR_TABLES       1 = удалить данные компании перед загрузкой
+                          (в задании GitHub Actions — отказ до первого обращения к базе)
   API_TIMEOUT             сек (default: 20)
   API_RETRY_MAX           попыток (default: 3)
   API_PAUSE_SEC           шаг паузы между обращениями к Altegio, сек (default: 0.4)
@@ -185,6 +186,7 @@ DAYS_AHEAD    = int(os.getenv("SYNC_DAYS_AHEAD",  "60"))
 DELETED_PAST_DAYS = 60
 CLEAR_TABLES  = os.getenv("SYNC_CLEAR_TABLES",    "0") == "1"
 GH_RUN_ID     = os.getenv("GITHUB_RUN_ID",        "")
+IN_GITHUB_ACTIONS = os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
 # Дней истории расписания (в каждую сторону от DATE_FROM)
 SCHEDULE_DAYS_HISTORY = int(os.getenv("SYNC_SCHEDULE_DAYS_HISTORY", "30"))
 # Самовосстанавливающаяся догрузка истории расписания (только в ночном full-режиме).
@@ -433,27 +435,6 @@ def api_log(ph,path,status,n,ms,extra=""):
 def sb_log(ph,table,op,n,ms):
     line=f"  SB   {op:<8} {table:<30} n={n}  {ms:.0f}ms"; _rec("SB",ph,line); print(line)
 
-def _notify_recalc_cycles(company_id):
-    """HTTP-хук: вызывает server POST /api/internal/recalc-cycles после синхронизации визитов."""
-    server_url = os.getenv("SERVER_URL", "").strip().rstrip("/")
-    api_key = os.getenv("INTERNAL_API_KEY", "").strip()
-    if not server_url or not api_key:
-        info("recalc", f"SERVER_URL/INTERNAL_API_KEY не заданы — пропуск recalc-cycles (company_id={company_id})")
-        return
-    url = f"{server_url}/api/internal/recalc-cycles"
-    try:
-        t0 = time.monotonic()
-        resp = requests.post(url, json={"company_id": company_id},
-                             headers={"Authorization": f"Bearer {api_key}"},
-                             timeout=60)
-        ms = (time.monotonic() - t0) * 1000
-        if resp.status_code == 200:
-            data = resp.json()
-            ok("recalc", f"cycles OK  services={data.get('services_updated',0)}  clients={data.get('client_cycles_upserted',0)}  {ms:.0f}ms")
-        else:
-            warn("recalc", f"cycles HTTP {resp.status_code}: {resp.text[:200]}  {ms:.0f}ms")
-    except Exception as e:
-        warn("recalc", f"cycles request failed: {e}")
 def dry_log(ph,msg): _rec("DRY",ph,msg); print(f"  [DRY]   {ph:<14} {msg}")
 
 class Stats:
@@ -2323,6 +2304,33 @@ def _link_ids(raw):
         out.add(i)
     return out
 
+def _read_pages(query, *order_cols):
+    """Все строки выборки: листание по 1000 с устойчивым порядком. query() отдаёт новую цепочку
+    запроса; сбой чтения — исключение наружу."""
+    rows, offset, PAGE = [], 0, 1000
+    while True:
+        q = query()
+        for col in order_cols:
+            q = q.order(col)
+        got = q.range(offset, offset + PAGE - 1).execute().data or []
+        rows.extend(got)
+        if len(got) < PAGE:
+            return rows
+        offset += PAGE
+
+def _category_map(ph, sb, table, cpk):
+    """Карта altegio_category_id → наш category_id. None — чтение сорвалось: тогда ключ category_id
+    не кладётся ни в одну строку прогона (пачка записи заполняет недостающий столбец пустым — у всех
+    строк или ни у одной), прежний раздел остаётся."""
+    try:
+        rows = _read_pages(lambda: sb.client.from_(table).select("altegio_category_id,category_id")
+                           .eq("company_id", cpk), "altegio_category_id")
+    except Exception as e:
+        warn(ph, f"{table}: карта разделов не прочиталась — category_id в этом прогоне не пишется, "
+                 f"прежний раздел остаётся: {e}")
+        return None
+    return {r["altegio_category_id"]: r["category_id"] for r in rows}
+
 def _prune_service_links(sb, cpk, table, other_col, listed, complete, write_ok=True):
     """Снимает связи услуги, которых больше нет у Altegio (серия data_altegio, блок 1,
     карточка 6N3): строки происхождения seed, чья пара отсутствует у услуги в общем ответе.
@@ -2433,13 +2441,8 @@ def phase4_services(api, sb, cpk):
     # Карта altegio_category_id -> наш PK category_id (по образцу phase7_products).
     # b_service.category_id хранит НАШ PK b_service_category.category_id, а не сырой
     # altegio-id. phase3_categories наполняет b_service_category до этой фазы, поэтому
-    # карта полная на момент апсерта услуг.
-    cat_map = {}
-    try:
-        res = sb.client.from_("b_service_category").select("altegio_category_id,category_id").eq("company_id",cpk).execute()
-        cat_map = {r["altegio_category_id"]: r["category_id"] for r in (res.data or [])}
-    except Exception:
-        pass
+    # карта полная на момент апсерта услуг. Карта не прочиталась — см. _category_map.
+    cat_map = _category_map("services", sb, "b_service_category", cpk)
     for d in data:
         sid = safe_int(d.get("id") or d.get("service_id"))
         if not sid: skipped+=1; continue
@@ -2447,7 +2450,6 @@ def phase4_services(api, sb, cpk):
         dur_sec = safe_int(d.get("seance_length") or d.get("duration") or d.get("step"))
         altegio_cat_id = safe_int(d.get("category_id"))
         row = {"altegio_service_id":sid,"company_id":cpk,
-               "category_id":cat_map.get(altegio_cat_id) if altegio_cat_id else None,
                "title":catalog_str(d.get("title"),255),
                # ARCH-090 FR-1, FR-2 (блок 1.1): поля услуги из ответа Altegio. '' — пусто у салона,
                # None — ключа в ответе нет (не загружено). Нынешний is_online ниже не тронут.
@@ -2470,6 +2472,8 @@ def phase4_services(api, sb, cpk):
                # отсутствию ниже ставит true после записи, как прежде.
                "is_deleted":False,
                "raw_data":d}
+        if cat_map is not None:
+            row["category_id"] = cat_map.get(altegio_cat_id) if altegio_cat_id else None
         # ARCH-090 FR-3, FR-4: переводы салона входят в строку у всех строк прогона или ни у одной
         # (пачка записи заполнила бы недостающий столбец пустым и стёрла бы прежнее).
         if translations is not None:
@@ -3163,8 +3167,8 @@ def _good_rows(d, cpk):
 
 def _replace_visit_lines(ph, sb, cpk, table, ids, rows):
     """Состав визита «стереть — записать» (серия data_altegio, блок 1, карточка 23J).
-    ids — записи прохода, чей состав переписывается (у состава — те, у кого список пришёл; у
-    ресурсов визита — все записи прохода); rows — строки этих записей. Стирается
+    ids — записи прохода, чей состав переписывается (те, у кого список пришёл, — и у состава,
+    и у держаний мест); rows — строки этих записей. Стирается
     состав всех ids; вставляются строки только тех, чьё стирание прошло: сорванное
     стирание — предупреждение, вставки по этим записям нет (лучше прежний или пустой
     состав, чем двойники). Сорвалась вставка после стирания — состав записей пачки
@@ -3255,15 +3259,21 @@ def _upsert_visits_batch(ph, api_data, cpk, sb):
     n_g = _replace_visit_lines(ph, sb, cpk, "b_visit_goods", good_ids, good_rows)
 
     # --- b_visit_resource ← raw_data.resource_instance_ids (ARCH-028, TASK-004) ---
-    vr_rows = []
+    # Держания переписываются только у записей, где Altegio прислал список (пустой тоже) и строка
+    # визита разобралась (ARCH-107 FR-22; то же правило — mirrorVisitResources продукта): нет
+    # списка — нет сведений, держание не трогается. Повтор номера места вставляется один раз
+    # (ключ b_visit_resource_uq).
+    vr_rows, vr_ids, vr_seen = [], [], set()
     for d in api_data:
         rid = safe_int(d.get("id"))
-        if not rid: continue
+        if rid not in live_ids: continue
         raw = d.get("resource_instance_ids")
         if not isinstance(raw, list): continue
+        vr_ids.append(rid)
         for iid_raw in raw:
             iid = safe_int(iid_raw)
-            if not iid: continue
+            if not iid or (rid, iid) in vr_seen: continue
+            vr_seen.add((rid, iid))
             vr_rows.append({
                 "altegio_record_id":   rid,
                 "altegio_instance_id": iid,
@@ -3274,11 +3284,8 @@ def _upsert_visits_batch(ph, api_data, cpk, sb):
     # карточка 2N7): сорвалось стирание — ресурсы этих записей не вставляются. Прежде вставка
     # шла всё равно и на живой базе падала целой пачкой на уникальном ключе
     # b_visit_resource_uq (патч 449): соседи, чьё стирание прошло, теряли держания, а у записи
-    # со сменённым ресурсом старое держание оставалось рядом с новым. Стираются, как и прежде,
-    # ресурсы ВСЕХ записей прохода (и тех, у кого списка в ответе нет), — область стирания не
-    # менялась. Держания записи, чья строка визита не разобралась, больше не вставляются: её нет
-    # среди стёртых.
-    n_vr = _replace_visit_lines(ph, sb, cpk, "b_visit_resource", record_ids, vr_rows)
+    # со сменённым ресурсом старое держание оставалось рядом с новым.
+    n_vr = _replace_visit_lines(ph, sb, cpk, "b_visit_resource", vr_ids, vr_rows)
 
     return n_v, n_s, n_g, n_vr, parse_errs
 
@@ -3496,32 +3503,30 @@ def phase7_products(api, sb, cpk):
     data, complete = api.fetch_complete_list(ENTITY_FETCH["products"])
     info("products", f"Получено: {len(data)} (complete={complete}) — постраничный обход, чинит обрезку")
     rows, skipped, seen_ids = [], 0, set()
-    cat_map = {}
-    try:
-        res = sb.client.from_("b_product_category").select("altegio_category_id,category_id").eq("company_id",cpk).execute()
-        cat_map = {r["altegio_category_id"]: r["category_id"] for r in (res.data or [])}
-    except Exception:
-        pass
+    cat_map = _category_map("products", sb, "b_product_category", cpk)
     for d in data:
         gid = safe_int(d.get("good_id") or d.get("id"))
         if not gid: skipped+=1; continue
         seen_ids.add(gid)
         altegio_cat_id = safe_int(d.get("category_id"))
-        rows.append({"altegio_good_id":gid,"company_id":cpk,
-                     "title":safe_str(d.get("title"),255),
-                     "unit":safe_str(d.get("unit_short_title") or d.get("unit"),50),
-                     # Закупочная цена товара (salons20_fixes 3.1, 96T): только actual_cost —
-                     # допущение по имени поля, на данных дома не сверено (сверка — строка
-                     # «сделано» блока 3.1). Пусто — NULL (маржа — прочерк), а не ноль.
-                     "cost_price":safe_float(d.get("actual_cost"), None),
-                     "category_id":cat_map.get(altegio_cat_id) if altegio_cat_id else None,
-                     "is_active":True,
-                     # webhook_kinds блок 2.3а (ответ владельца 11): товар, пришедший
-                     # в ответе Altegio, жив — вернувшийся снимает пометку «удалён» сам,
-                     # как мастер и услуга (фазы 2 и 4). Сверка-по-отсутствию ниже ставит
-                     # true уже ПОСЛЕ записи — порядок «записать → сверка» прежний.
-                     "is_deleted":False,
-                     "raw_data":d})
+        row = {"altegio_good_id":gid,"company_id":cpk,
+               "title":safe_str(d.get("title"),255),
+               "unit":safe_str(d.get("unit_short_title") or d.get("unit"),50),
+               # Закупочная цена товара (salons20_fixes 3.1, 96T): только actual_cost —
+               # допущение по имени поля, на данных дома не сверено (сверка — строка
+               # «сделано» блока 3.1). Пусто — NULL (маржа — прочерк), а не ноль.
+               "cost_price":safe_float(d.get("actual_cost"), None),
+               "is_active":True,
+               # webhook_kinds блок 2.3а (ответ владельца 11): товар, пришедший
+               # в ответе Altegio, жив — вернувшийся снимает пометку «удалён» сам,
+               # как мастер и услуга (фазы 2 и 4). Сверка-по-отсутствию ниже ставит
+               # true уже ПОСЛЕ записи — порядок «записать → сверка» прежний.
+               "is_deleted":False,
+               "raw_data":d}
+        # Карта не прочиталась — раздел не пишется ни у одного товара (_category_map).
+        if cat_map is not None:
+            row["category_id"] = cat_map.get(altegio_cat_id) if altegio_cat_id else None
+        rows.append(row)
     n = sb.upsert_batch("products","b_product",rows,on_conflict="altegio_good_id,company_id")
     STATS.add("products",fetched=len(data),upserted=n,skipped=skipped)
     ok("products",f"b_product: {n}")
@@ -3582,8 +3587,8 @@ def phase10_resources(api: "Altegio", sb: "SB", cpk: int):
 
     rows = _filter_protected_manual(sb, "b_resource", rows,
                                     ["altegio_resource_id","company_id"])
-    n = sb.upsert_batch("resources", "b_resource", rows,
-                        on_conflict="altegio_resource_id,company_id")
+    n, res_ok = sb.upsert_batch("resources", "b_resource", rows,
+                                on_conflict="altegio_resource_id,company_id", with_status=True)
     STATS.add("b_resource", fetched=len(data), upserted=n)
     ok("resources", f"Ресурсов: {n}")
 
@@ -3609,10 +3614,211 @@ def phase10_resources(api: "Altegio", sb: "SB", cpk: int):
             })
     inst_rows = _filter_protected_manual(sb, "b_resource_instance", inst_rows,
                                          ["altegio_instance_id","company_id"])
-    n_ri = sb.upsert_batch("resources", "b_resource_instance", inst_rows,
-                           on_conflict="altegio_instance_id,company_id")
+    n_ri, inst_ok = sb.upsert_batch("resources", "b_resource_instance", inst_rows,
+                                    on_conflict="altegio_instance_id,company_id", with_status=True)
     STATS.add("resource_instance", fetched=len(inst_rows), upserted=n_ri)
     ok("resources", f"Экземпляров ресурсов: {n_ri}")
+
+    # Отложенная базой строка — тоже не чистая запись: место-замена могло не лечь, а прежнее снялось бы.
+    clean = DRY_RUN or (res_ok and inst_ok and n == len(rows) and n_ri == len(inst_rows))
+    _prune_resources(sb, cpk, body, data, write_ok=clean)
+
+
+def _salon_today(sb, cpk):
+    """Сегодняшний день по часам салона. Пояс не прочитан — заведомо более ранний день (UTC минус
+    сутки): так живой считается больше записей, это осторожная сторона."""
+    company_row = sb.select_one("b_company", "company_id", cpk)
+    salon_tz = _validate_timezone((company_row or {}).get("timezone"))
+    if salon_tz:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo(salon_tz)).date()
+    info("resources", "пояс салона не прочитан — «сегодня» взято заведомо ранним днём (UTC минус сутки)")
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).date()
+
+
+def _places_held_by_live_visits(sb, cpk, place_ids):
+    """Номера мест из place_ids, которые держит живая запись: день визита — сегодня по часам салона
+    или позже, не удалена и не «не пришёл» (пустая отметка — живая). Сбой чтения — исключение."""
+    today = _salon_today(sb, cpk).isoformat()
+    visits = _read_pages(lambda: sb.client.table("b_visit")
+                         .select("altegio_record_id,is_deleted,attendance")
+                         .eq("company_id", cpk).gte("visit_date", today), "altegio_record_id")
+    live = [v.get("altegio_record_id") for v in visits
+            if v.get("is_deleted") is not True and v.get("attendance") != -1]
+    held = set()
+    for i in range(0, len(live), 500):
+        chunk = live[i:i+500]
+        rows = _read_pages(lambda: sb.client.table("b_visit_resource")
+                           .select("altegio_record_id,altegio_instance_id")
+                           .eq("company_id", cpk)
+                           .in_("altegio_record_id", chunk)
+                           .in_("altegio_instance_id", place_ids),
+                           "altegio_record_id", "altegio_instance_id")
+        held |= {safe_int(r.get("altegio_instance_id")) for r in rows}
+    return held
+
+
+def _prune_resources(sb, cpk, body, data, write_ok=True):
+    """Снимает места и группы мест, которых больше нет у Altegio (ARCH-107, место 3, FR-18 — FR-21).
+    Поля «удалено» у таблиц мест нет: строка удаляется; вернулось в Altegio — ближайшая загрузка
+    вставит её заново.
+
+    УСЛОВИЯ (любое не выполнено — не снимается НИЧЕГО): полный режим; ответ непуст (отказ Altegio
+    отсеян вызывающим); итог meta, если он есть, равен числу групп; у каждой группы разобрался номер;
+    обе записи поверх прошли без сбоя и без отложенных строк; наши строки прочитались целиком.
+
+    ИСЧЕЗЛО: группа в ответе со списком мест — наши места этой группы, номеров которых в нём нет
+    (пустой список значит «мест нет»); списка нет или он не разобрался — места группы не трогаются;
+    группы в ответе нет — все её места и она сама. Место, чей номер назван у любой группы, не
+    исчезнувшее: оно могло переехать.
+
+    НЕ СНИМАЕТСЯ и в исчезнувшем: строка не из загрузки; место с держанием живой записи; последнее
+    место группы, на которую ссылается услуга (остаётся с меньшим номером); сама группа, пока на неё
+    ссылается услуга или у неё осталось место. Связь удалённой услуги ссылкой не считается: её
+    строки не снимает никто (_prune_service_links смотрит только услуги из ответа), а сама услуга
+    к этой фазе уже помечена. Порядок — места, затем группы без мест."""
+    ph = "resources"
+    skipped = "снятие исчезнувших мест пропущено — "
+    if SYNC_MODE != "full":
+        info(ph, skipped + "режим не full")
+        return
+    if not data:
+        try:
+            any_place = (sb.client.table("b_resource_instance").select("altegio_instance_id")
+                         .eq("company_id", cpk).limit(1).execute().data)
+        except Exception as e:
+            warn(ph, skipped + f"ответ пуст, а наши места не прочитались: {e}")
+            return
+        if any_place:
+            warn(ph, skipped + "Altegio вернул пустой список, а места у нас есть")
+        else:
+            note(ph, skipped + "мест нет ни в ответе, ни у нас")
+        return
+    totals = [t for t in (safe_meta_total(body, k) for k in ("total_count", "count")) if t is not None]
+    if any(t != len(data) for t in totals):
+        warn(ph, skipped + f"итог ответа {totals} не сошёлся с числом групп в нём ({len(data)})")
+        return
+    listed: Dict[int, Optional[set]] = {}   # группа из ответа → номера её мест | None (список не разобрался)
+    named: set = set()                      # номера мест, названные в ответе любой группой
+    for d in data:
+        gid = safe_int(d.get("id"))
+        if not gid:
+            warn(ph, skipped + "у группы в ответе не разобрался номер: кого назвали, неизвестно")
+            return
+        raw = d.get("instances")
+        listed[gid] = _link_ids(raw)
+        for el in (raw if isinstance(raw, list) else []):
+            iid = safe_int(el.get("id")) if isinstance(el, dict) else safe_int(el)
+            if iid:
+                named.add(iid)
+    if not write_ok:
+        warn(ph, skipped + "запись мест прошла со сбоем")
+        return
+    try:
+        groups = _read_pages(lambda: sb.client.table("b_resource")
+                             .select("altegio_resource_id,source").eq("company_id", cpk),
+                             "altegio_resource_id")
+        places = _read_pages(lambda: sb.client.table("b_resource_instance")
+                             .select("altegio_instance_id,altegio_resource_id,source").eq("company_id", cpk),
+                             "altegio_instance_id")
+        dead_services = {safe_int(r.get("altegio_service_id")) for r in _read_pages(
+            lambda: sb.client.table("b_service").select("altegio_service_id")
+            .eq("company_id", cpk).eq("is_deleted", True), "altegio_service_id")}
+        linked = {safe_int(r.get("altegio_resource_id")) for r in _read_pages(
+            lambda: sb.client.table("b_service_resource")
+            .select("altegio_service_id,altegio_resource_id").eq("company_id", cpk),
+            "altegio_service_id", "altegio_resource_id")
+            if safe_int(r.get("altegio_service_id")) not in dead_services}
+        gone, foreign = [], []              # (место, группа) из загрузки; номера чужих строк
+        for r in places:
+            iid, gid = safe_int(r.get("altegio_instance_id")), safe_int(r.get("altegio_resource_id"))
+            if not iid or not gid or iid in named or (gid in listed and listed[gid] is None):
+                continue
+            if r.get("source") == "seed":
+                gone.append((iid, gid))
+            else:
+                foreign.append(iid)
+        # Записи читаются только когда есть кого снимать.
+        held = _places_held_by_live_visits(sb, cpk, [iid for iid, _ in gone]) if gone else set()
+    except Exception as e:
+        warn(ph, skipped + f"наши строки не прочитались: {e}")
+        return
+
+    drop: Dict[int, List[int]] = {}         # группа → снимаемые места
+    for iid, gid in gone:
+        if iid not in held:
+            drop.setdefault(gid, []).append(iid)
+    last = []
+    for gid, iids in drop.items():
+        if gid in linked and len(iids) == sum(1 for r in places if safe_int(r.get("altegio_resource_id")) == gid):
+            keep = min(iids)
+            iids.remove(keep)
+            last.append(keep)
+    dropped = {iid for iids in drop.values() for iid in iids}
+    occupied = {safe_int(r.get("altegio_resource_id")) for r in places
+                if safe_int(r.get("altegio_instance_id")) not in dropped}
+    drop_groups, kept_groups = [], {}
+    for r in groups:
+        gid = safe_int(r.get("altegio_resource_id"))
+        if not gid or gid in listed:
+            continue
+        if r.get("source") != "seed":
+            kept_groups.setdefault("строка не из загрузки", []).append(gid)
+        elif gid in linked:
+            kept_groups.setdefault("на группу ссылается услуга", []).append(gid)
+        elif gid in occupied:
+            kept_groups.setdefault("у группы остались места", []).append(gid)
+        else:
+            drop_groups.append(gid)
+
+    for why, iids in (("строка не из загрузки", foreign),
+                      ("на месте есть живая запись сегодня или позже", sorted(held)),
+                      ("последнее место группы, на которую ссылается услуга", last)):
+        if iids:
+            warn(ph, f"мест нет в ответе Altegio, но не снято: {len(iids)} — {why} "
+                     f"(номера {sorted(iids)[:20]})")
+    for why, gids in kept_groups.items():
+        warn(ph, f"групп мест нет в ответе Altegio, но не снято: {len(gids)} — {why} "
+                 f"(номера {sorted(gids)[:20]})")
+
+    n_places = len(dropped)
+    if not n_places and not drop_groups:
+        ok(ph, f"снимать нечего (проверено мест {len(places)}, групп {len(groups)})")
+        return
+    if DRY_RUN:
+        dry_log(ph, f"SKIP DELETE b_resource_instance n={n_places}, b_resource n={len(drop_groups)}")
+        return
+
+    def delete(table, col, ids):
+        t0 = time.monotonic()
+        r = (sb.client.table(table).delete()
+             .eq("company_id", cpk)
+             .eq("source", "seed")
+             .in_(col, ids)
+             .execute())
+        n = len(r.data) if r.data else 0
+        sb_log(ph, table, "DELETE", n, (time.monotonic()-t0)*1000)
+        return n
+
+    removed, removed_groups, failed = 0, 0, set()
+    for gid, iids in sorted(drop.items()):
+        iids = sorted(iids)
+        for i in range(0, len(iids), 500):
+            try:
+                removed += delete("b_resource_instance", "altegio_instance_id", iids[i:i+500])
+            except Exception as e:
+                failed.add(gid)
+                err(ph, f"b_resource_instance: снятие мест группы {gid}: {e}")
+    drop_groups = sorted(g for g in drop_groups if g not in failed)
+    for i in range(0, len(drop_groups), 500):
+        try:
+            removed_groups += delete("b_resource", "altegio_resource_id", drop_groups[i:i+500])
+        except Exception as e:
+            err(ph, f"b_resource: снятие групп мест: {e}")
+    STATS.add("b_resource_instance_removed", fetched=len(places), upserted=removed)
+    STATS.add("b_resource_removed", fetched=len(groups), upserted=removed_groups)
+    info(ph, f"снято мест {removed} из {n_places}, групп {removed_groups} из {len(drop_groups)} — "
+             f"их нет в ответе Altegio (проверено мест {len(places)}, групп {len(groups)})")
 
 
 # =============================================================================
@@ -5597,7 +5803,6 @@ def _run_fast(api, sb, cpk):
     phase6_visits(api, sb, cpk)
     phase6b_upcoming(api, sb, cpk)
     _sync_log_update_group(sb, sid, "visits", "done", _GROUP_UPSERTED)
-    _notify_recalc_cycles(cpk)
 
     # --- group: financials ---
     _set_progress_group("financials", sb)
@@ -5682,11 +5887,10 @@ def _run_full(api, sb, cpk):
     _sync_log_update_group(sb, sid, "visits", "running")
     phase6_visits(api, sb, cpk)
     phase6b_upcoming(api, sb, cpk)
-    # Проход прошедших дней — только здесь, в полном режиме, и до пересчёта циклов:
-    # пересчёт должен идти уже без погашенных записей (ARCH-056 FR-18).
+    # Проход прошедших дней — только здесь, в полном режиме, и внутри группы visits: она
+    # кончается уже с погашенными записями (ARCH-056 FR-18).
     phase6c_deleted_past(api, sb, cpk)
     _sync_log_update_group(sb, sid, "visits", "done", _GROUP_UPSERTED)
-    _notify_recalc_cycles(cpk)
 
     # ── group: financials ──
     _set_progress_group("financials", sb)
@@ -5938,6 +6142,12 @@ def main():
     if part_error is not None:
         err("main", f"{part_error} — прогон не начат, ни один салон не тронут")
         etl_debug_log.fail("bad_part"); sys.exit(1)
+
+    # Стирание данных салона из задания GitHub запрещено: отказ до первого обращения к базе.
+    if CLEAR_TABLES and IN_GITHUB_ACTIONS:
+        err("main", "SYNC_CLEAR_TABLES=1 в задании GitHub Actions — стирать данные салона отсюда "
+                    "нельзя; прогон не начат, ни один салон не тронут")
+        etl_debug_log.fail("clear_refused"); sys.exit(1)
 
     sb = SB(SB_URL, SB_KEY)
     etl_debug_log.attach_client(sb.client)    # ход работы — в b_debug_log (только при ETL_QUIET=1)

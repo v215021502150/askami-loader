@@ -68,6 +68,7 @@ FAIL_CODES = {
     "no_db_keys":     "нет SUPABASE_URL или SUPABASE_KEY",
     "db_unreachable": "база не ответила",
     "bad_part":       "неверное значение SYNC_PART",
+    "clear_refused":  "просьба стереть данные салона из задания GitHub Actions",
     "no_companies":   "отобранных салонов нет, и это не случай «все отобранные вне обмена»",
     "crash":          "необработанное исключение",
     "interrupted":    "прерывание",
